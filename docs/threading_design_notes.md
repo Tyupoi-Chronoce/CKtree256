@@ -1,146 +1,119 @@
-# 后台缓存淘汰线程：设计注意事项
+# Tree256 缓存与后台淘汰线程：当前实现与边界
 
-> 状态：设计草稿，**尚未实现**。  
-> 适用对象：计划在 `Tree256` 构造时启动、析构时停止的后台线程，周期性调用私有的 `_cache_eviction`。  
-> 基准源码：`classBasic.cpp`（2026-11-16，721 行，SHA256 `ad23e0e0...874bc6`）。源码变化后请同步核对行号。
+> 状态：**已实现**；本文描述 2026-12-23 main 工作树的实际代码，不是未来设计稿。
+> 基准源码：`classBasic.cpp` 1106 行，SHA256 `b7965cb8cfc575746e8995b365e03c024eacdf7876370f558fd9d3e9344d051f`。
+> 源码或行号变化后重读。实现前提仍然是 pre-alpha：普通调用路径有临时探针，但没有 TSAN/ASan，也没有正式并发压力套件。
 
-## 1. 现在有什么、没有什么
+## 1. 已有组件
 
-当前已经存在：
+- `privateMutex`（`std::mutex`，非递归）保护树结构、外部链接记录、HVcache 三块数组、命中统计和 worker 状态。**public** 方法每入口取一次；**private helper** 要求调用方已持锁，自己不再锁。`_find_node` 仍用 `tempNodeP_4easyFind` 这个成员做临时 scratch。
+- HVcache 的有效槽是 `1..size0f_HVcache`（`size = max(255, HVcache_size)`）；`HVcache_nodeP[0]` 是哨兵。`HVcache_nodeP` 持有 **非拥有** 的 `treeNode*`，`HVcache_aliveState` 和 `HVcache_generation` 与它等长。缓存不拥有也不删除节点；节点由树拥有。
+- `speedUp_with_HVcacheStack` 打开时用 `_stack<size_t> HVcache_freeSlots_stack`（节点池栈）保存空闲索引。
+- `_get_linkNode` 在解析跨分支链接时先查源节点记录的缓存；校验失败就清源记录、回退按路径解析。`_put2cache` 在目标命中达到阈值时尝试把**目标**放入缓存，并在**源节点**的 `is_linkNode_targetCached / linkNode_cacheIndex / linkNode_cacheGeneration` 上记录快地址。路径仍然是事实来源。
+- `_cache_eviction` 是内部同步淘汰例程。`auto_cache_eviction == true` 的实例在构造时启动一个 `std::thread` 运行 `_thread_loop`；默认关闭。`auto_cache_eviction` 为真时 public `cache_eviction` 直接返回 `false`，手动和自动不混用。
 
-- `_cache_eviction(bool sweep=false, bool hit_downrade=false, uint8_t penalty=8u)`：在持有 `privateMutex` 的前提下遍历 HVcache，可以 sweep 冷槽、给被淘汰节点扣惩罚值，槽满且第一轮没淘汰时兜底淘汰命中次数最少的节点。位置约在 `classBasic.cpp:495`。
-- `get_linkNode(path, len)`：public 入口，内部加锁，按源路径解析链接；目标命中次数超过阈值后调用 `_put2cache` 把目标放进 HVcache。位置约在 `classBasic.cpp:676`。
-- `privateMutex`：保护根指针、树结构和 HVcache 槽表。public 入口每次持锁一次；private helper 要求调用方已经持锁。
+## 2. 生命周期
 
-当前**没有**：
+### 构造（`classBasic.cpp:817-874`）
 
-- 没有任何代码调用 `_cache_eviction`；
-- 没有后台线程、停止标志、条件变量或线程池；
-- 没有 pin（固定缓存节点）协议，也没有公开的稳定节点句柄；
-- 没有并发测试、TSAN/ASan 验证。
+1. `size0f_HVcache` 取 `max(HVcache_minSize, HVcache_size)`（最小值 `0xff`）。成员初始化器先设置选项和标志。
+2. 先用四个 `unique_ptr` 独立持有 root node、`treeNode*[]`、`bool[] alive`、`uint32_t[] generation`；全部成功后再把裸成员指向它们。
+3. `treeID` 从 `_tree_IDG`（`std::atomic<size_t>`，`fetch_add`）取得。
+4. 若开 `speedUp`，从最大索引倒序把空格 push 进 free-slots 栈。
+5. **最后**才在 `if (auto_cache_eviction)` 里的 `try` 中构造 `back_thread = std::thread(&Tree256::_thread_loop, this)`。
+6. 如果线程构造抛异常，`catch (... )` 将四个裸成员指针置空再 `throw`，让仍在作用域的 `unique_ptr` 释放所有已分配内存。没有成功构造的 Tree256 不运行析构，所以不能只依赖析构清内存。
+7. 成功后才对四个 `unique_ptr` `release()`，再按调试开关打印。worker 此时已启动；线程可能立刻阻塞在 `privateMutex` 上。所有它要读的成员在线程启动前已经初始化。
+8. `Tree256` 复制构造和复制赋值都 `= delete`；没有实现移动。扩展这个类时不要把数组释放/线程启动顺序打乱。
 
-所以本文是“将来要加线程时别踩这些坑”的清单，不是对已实现行为的描述。
+### 析构（`classBasic.cpp:1078-1097`）
 
-## 2. 推荐的生命周期
+1. 取 `privateMutex`，在锁内设 `backThread_stopRepuested = true`，然后释放锁。
+2. 锁外 `backThread_CV.notify_all()`；若 `back_thread.joinable()` 就在**未持有 `privateMutex`** 时 `join()`。
+3. join 返回后重新取锁，`_free_nodeTree(&rootNodeP)`，再 `delete[]` 三个数组（`HVcache_nodeP`、`HVcache_aliveState`、`HVcache_generation`）。
+4. 顺序不能反：worker 循环在 `wait_for` 醒来并返回时持有 `privateMutex`。如果析构先拿锁再 join 会死锁。若没有开启 auto，`back_thread` 是默认构造的；`joinable()` 为 false，直接略过 join。
 
-目标形态：一个 `Tree256` 实例最多一个 worker；构造完成后启动，析构时先停再释放。伪代码：
+`stop` 请求和 `evictionRequested` 是锁保护的普通 bool，不是 atomic；只有 `_tree_IDG` 是 atomic。`notify_all` 可以发生在释放锁后——谓词和锁保证不会丢唤醒。
 
-```cpp
-class Tree256
-{
-    std::mutex privateMutex;
-    std::condition_variable wakeCv;
-    std::atomic<bool> stopRequested{false};
-    std::thread worker;              // 或者 std::jthread
-    std::chrono::milliseconds period{1000};
-    bool workerStarted = false;
+## 3. worker 循环（`_thread_loop`，`classBasic.cpp:764-812`）
 
-    void _evictionLoop()
-    {
-        std::unique_lock<std::mutex> lock(privateMutex);
-        while (!stopRequested.load(std::memory_order_relaxed))
-        {
-            wakeCv.wait_for(lock, period, [this] {
-                return stopRequested.load(std::memory_order_relaxed);
-            });
-            if (stopRequested.load(std::memory_order_relaxed)) { break; }
-            try
-            {
-                _cache_eviction(true, true, 8u);
-            }
-            catch (...)
-            {
-                // 后台线程不能把异常抛出去：std::terminate。
-                // 记录错误/降级，具体策略由实现决定。
-            }
-        }
-    }
-};
-```
+`_thread_loop` 是 `noexcept`，函数体包在 `try` 中。正常全程持有 `std::unique_lock<std::mutex> lock(privateMutex)`；`wait_for` 会临时放锁并在返回时重新持有。
 
-构造顺序必须是：
+- 初始 `uint16_t wait_time_unitSec = 16`；`cache_usedSlots_checkPoint = cache_usedSlots`；`running_times = 0`；`last_time = steady_clock::now()`。
+- 每轮 `backThread_CV.wait_for(lock, seconds(wait_time_unitSec), predicate)`，谓词是 `backThread_evictionRequested || backThread_stopRepuested`。因此，没有请求也没有停止时按当前秒数超时醒来；有请求/停止可提前唤醒。
+- 醒来后：`usedSlots_delta = max(0, cache_usedSlots - checkpoint)`；`waitet_time_unitSec = duration_cast<double>(now - last_time).count()`；更新 `last_time = now`；`usedSlots_speed = elapsed > 0 ? delta / elapsed : 0`；`cache_used_rate = cache_usedSlots / size0f_HVcache`。
+- `need_eviction = backThread_evictionRequested || cache_used_rate > 0.86`。
+- 下一轮等待时间按占用率或增速选（按此顺序）：`rate > 0.75 || speed > 8` 取 `8` 秒；否则 `rate > 0.5 || speed > 3` → `16`；否则 `rate > 0.3 || speed > 1.5` → `32`；否则 `128` 秒。这些是硬编码启发式，未做调参结论。
+- 若 `backThread_stopRepuested` 则 `break`。否则清 `backThread_evictionRequested = false`，调用 `_thread_run_aCycle(running_times, need_eviction)`，`++running_times`，更新 checkpoint，循环。注意 `need_eviction` 是醒来时从当前 `cache_usedSlots` 再算的；占用率阈值本身不会立即唤醒，只有 `wait_for` 到期或 `evictionRequested` 被 notify 才会检查。入缓存失败设请求正是为了提前唤醒。
+- 异常处理：任何异常离开 `try` 时 unique_lock 先析构释放锁，然后 `catch (... )` 重新取锁并置 `backThread_failed = true`；线程正常结束（不是 unwind）。若手动无锁调用内层 helper 抛异常会不同，不要那样调用。
+- `get_backThread_alive()` 返回 `auto_cache_eviction ? !backThread_failed : false`（`:1068`）。它是状态标志，不做 OS 线程探测；自动模式已开启且 worker 没进 catch 时返回 true。`backThread_failed` 当前没有对外细分原因。
 
-1. 分配根节点、`HVcache_nodeP`、`HVcache_aliveState`、`HVcache_generation`；
-2. 所有成员初始化完成；
-3. **最后**启动 worker；
-4. 如果 `std::thread` 构造抛出 `std::system_error`，用 RAII/unique_ptr 释放已分配内存，再决定是让构造失败还是降级为“无后台线程”。
+### 周期动作（`_thread_run_aCycle`，`:742-756`）
 
-不要先起线程、再继续分配缓存数组，否则 worker 可能看到半初始化的成员。
+- 若 `need_eviction`：`_cache_eviction(true, true)`，即 sweep + hit_downGrade，penalty 用默认参数 `8u`，返回。
+- 否则依 `running_times`：
+  - `% 5 == 0`：`sweep = true`，penalty 保持 `4u`；
+  - 否则 `% 7 == 0`：`sweep = true`，`penalty = 8u`；
+  - 否则 `% 3 == 0`：`hit_downGrade = true`，`sweep = false`，penalty `4u`；
+  - 其他：本轮不做操作。
+- 最后调 `_cache_eviction(sweep, hit_downGrade, penalty_value)`。因为分支是 `else if`，35 的倍数走 `%5` 的分支而不是 `%7`。
 
-析构顺序必须是：
+## 4. 缓存准入与淘汰
 
-1. `stopRequested.store(true)`；
-2. `wakeCv.notify_all()`；
-3. **在拿 `privateMutex` 之前** `join()`；
-4. 再 `std::unique_lock<std::mutex> lock(privateMutex)`；
-5. `_free_nodeTree(&rootNodeP)`；
-6. `delete[]` 三个 HVcache 数组。
+### 4.1 准入
 
-第 3 步和第 4 步的顺序是硬约束：worker 在循环里持有 `privateMutex`。如果析构先拿锁再 join，worker 永远等不到锁，析构永远等不到 worker，直接死锁。
+`_get_linkNode`（`classBasic.cpp:670-734`）解析外部链接：
 
-## 3. 锁与调用规则
+- 源记录声称目标在缓存时，要求 `linkNode_cacheIndex` 在有效范围，`HVcache_aliveState[index]` 为真、`HVcache_nodeP[index]` 非空、槽 `HVcache_generation` 等于源记录 generation，且目标 `self_in_cache && self_cacheIndex == index`。全部满足才算 cache hit，递增目标的 `hitCounts_4beJumped` 及 `cacheHit_timesCount`、`linkJump_timesCount`；饱和到最大值后不再加。任何校验失败走 `_forget_link_cache` 再按路径解析。
+- 路径命中目标后递增目标 `hitCounts_4beJumped`（饱和），当它 **严格大于** `minCounts_move2cache = 0x0f (15)` 才调 `_put2cache`；同时递增 `linkJump_timesCount`。目标路径长度为 0 的根节点特判：只累计计数并返回 root，不进入缓存（不能把 root 放入 HVcache）。
+- `_put2cache`（`:537-573`）：必须已有外部链接且目标可解析；目标命中数 `<= 15` 时返回 false。若源记录的旧槽仍指向这个目标，则刷新记录并返回 false（已在缓存）；否则清源记录。随后 `_can_putInto_cache(targetNodeP)`。成功“新放入”才返回 true，并写源记录 `is_linkNode_targetCached = true / linkNode_cacheIndex / linkNode_cacheGeneration`。
+- `_can_putInto_cache`（`:144-235`）只在锁内运行：`speedUp` 时可先从 self 标志和 free stack 取空槽，失败再线性扫描找已有或在用的槽；普通路径扫 `1..size`，遇 `!alive` 的可作空槽。有槽则写 `HVcache_nodeP[slot] = node`、alive=true、`generation = _nextCacheGeneration(gen)`、新增时 `++cache_usedSlots`、设 node `self_in_cache=true / self_cacheIndex`。若没有空槽且 auto 开：`++cache_admissionFailures`、设 `backThread_evictionRequested = true`、`backThread_CV.notify_one()`。没有自动线程时不通知，不会自动淘汰。
+- 链接替换、被释放的节点、校验失败的旧缓存记录走 `_forget_link_cache` / `_remove_self_from_cache`。清槽增 generation、减 `cache_usedSlots`，可 push 回 free-slots 栈。**没有 pin**；缓存只存快捷指针，不保节点生存期。
 
-- worker 只允许拿 `privateMutex`，不要在持锁时再拿第二把锁。将来若增加 link 注册表、统计锁等，必须写清全局锁顺序，并保证 worker 与 public 入口使用同一顺序。
-- worker 内只调用“要求调用方持锁”的 private helper，例如 `_cache_eviction`、`_remove_self_from_cache`；不要调用 `get_linkNode`、`free_nodeTree` 这类自己加锁的 public 方法。
-- public 入口不要在持锁时等待 worker、join 或 condition_variable，否则同样可能死锁。
-- `hitCounts_4beJumped`、`self_in_cache`、`self_cacheIndex`、`linkNode_cacheIndex`、`linkNode_cacheGeneration` 以及三个 HVcache 数组都只能在持 `privateMutex` 时读写。不要为了“读一个计数”绕过锁；32 位读写本身原子不代表复合状态一致。
-- 不要用 `sleep_for` 轮询：它不能被停止信号及时唤醒，析构可能要等一个完整周期。用 `condition_variable::wait_for(lock, period, predicate)`，停止时 `notify_all`。
-- 条件变量的谓词要同时检查 stop 和周期；`wait_for` 可能虚假唤醒，返回后要重新判断。
-- worker 的周期应当可配置，默认不要太短。淘汰本身要扫描整个槽表；高频扫描会和 public 操作抢 `privateMutex`。
+### 4.2 `_cache_eviction(sweep, hit_downGrade, penalty)`（`:361-438`）
 
-## 4. 异常与失败路径
+一次 O(size) 锁内扫描，`1..size`；不是 LRU，也不算命中率淘汰。含义：
 
-- 线程函数中任何未捕获异常都会触发 `std::terminate`。worker 体必须 `try/catch (...)`，至少把异常吞掉并记录状态。
-- `_cache_eviction` 当前不分配内存，理论上只做指针和计数操作；将来若加入分配、日志或回调，要单独处理 `std::bad_alloc` 和回调异常。
-- 线程创建失败（`std::system_error`）不能留下半启动状态：要么构造失败并释放资源，要么明确降级为“无后台淘汰”，并把状态暴露给调用方。
-- 不要在 worker 里调用用户回调；如果将来必须调用，回调必须在锁外执行，并定义回调抛异常时的行为。
+1. `!alive` 但指针非空：指针置 nullptr，generation 递增（`_nextCacheGeneration`，保证非 0），speedUp 且未在栈中则 push 该索引；`isFull=false`，跳过该槽。**不调整 cache_usedSlots**。
+2. `alive` 但指针空：alive 置 false、generation 递增、可选 push；`isFull=false`，跳过。**同样不调整 cache_usedSlots**。
+3. 对有效槽：若 `hit_downGrade`，先做 `hitCounts_4beJumped *= 0.8`（uint32 整数截断，即降约 20%）。若 `sweep` 且更新后的 counts `<= minCounts_move2cache (15)`，调 `_remove_self_from_cache(node)`；成功则计数再减 `penalty`（若原本 `<= penalty` 则置 0），`result = true`，继续。
+4. 没被 sweep 的槽参与 `leastNode` / `leastCount` 选择，保存当前扫描中 hits 最小的有效节点（平手保留先遇到的）。
+5. 扫描结束：如果 `isFull && !result && leastNode != nullptr`，即没发现任何空槽、本轮 sweep 没逐出一项，则兜底逐出 `leastNode`，同样扣 penalty、`result = true`。如果有空槽则 `isFull` 已被前面设 false，不强行逐出。
+6. 返回 true 表示至少逐出一项（包括兜底）；否则 false。`evictedNodes_counts` 只是调试打印用。`_remove_self_from_cache` 返回 false 时当前实现可能提前 `return false`；锁状态不变。
 
-## 5. 返回指针的存活期
+`cache_usedSlots` 是由增量维护的计数；上面第 1、2 类 broken-slot 修复不会修正它。因此在异常状态恢复后，占用率、`_print_general_debugInfo` 的统计可能与真实槽数有差。这是已知遗留，不要在文档或测试里假定二者始终一致。
 
-这是加线程后最容易出错的地方：
+### 4.3 统计
 
-- `get_linkNode` 当前返回目标节点的裸 `treeNode*`，不是稳定句柄。它解锁后仍然指向树内节点；只要目标节点没有被 `free_nodeTree` 释放，指针就有效。
-- 淘汰线程只清缓存槽，不删除节点，所以“缓存淘汰”本身不会让 `get_linkNode` 返回值悬垂；但另一个线程调用 `free_nodeTree` 会删除节点，此时调用方手里的指针就是悬垂指针。
-- 现在没有 pin/引用计数，也没有“节点正在被外部使用”的登记。加后台线程之前，至少要明确：返回指针只在“调用方自己保证目标节点不会被其他线程 `free_nodeTree` 掉”时安全；单线程串行访问可以，跨线程共享则必须 pin 或改用稳定句柄。public `get_linkNode` 返回前已经释放了 `privateMutex`，不能靠“调用方持锁”来保护这个指针。
-- 如果未来要跨线程安全地返回节点，建议改成稳定句柄（索引 + generation）或 `shared_ptr` 节点所有权；不要靠“淘汰线程不删节点”来掩盖 `free_nodeTree` 的竞争。
+- `cacheHit_timesCount / linkJump_timesCount` 在锁内更新并在 `UINT64_MAX` 饱和；`hitCounts_4beJumped` 在 `UINT32_MAX` 饱和。
+- `get_cacheHit_rate()` 在 `linkJump_timesCount == 0` 时返回 `0.0`，否则 `cacheHit_timesCount / linkJump_timesCount`（double）；空树是 0，不是 NaN。
+- `cache_admissionFailures` 和 `cache_underPressure` 是内部字段，没有 public getter；`cache_underPressure` 当前未见读写。调试打印会读状态，不能当作并发安全接口。
 
-## 6. 线程模型与成本
+## 5. 锁、异常和外部 C API 的边界
 
-- “每个 `Tree256` 一个 worker”实现简单，但实例多时线程数线性增长。大量小树建议共享一个调度器/线程池，或者只在显式开启时启动。
-- 如果坚持一树一线程：构造/析构成本、栈空间（Windows 默认保留较大）、调试时线程数都会增加；README 和 API 文档要写明。
-- `std::jthread`（C++20）可以自动 join 并提供 `stop_token`，但仍建议显式 `request_stop()` + `join()` 后再释放数组，避免“先释放、后停止”的错觉。用之前先在目标工具链上最小验证（本机 w64devkit GCC 14.2.0 可编译 `std::thread` / `std::jthread`；其他 ABI 不要假设）。
-- 若使用 `std::jthread`，注意它的析构会自动 join；如果成员声明顺序导致数组先于 `jthread` 析构，仍可能出问题。成员声明顺序应保证 worker 先停止，再释放它访问的数据。
+- private helper（`_cache_eviction`、`_thread_run_aCycle`、`_thread_loop`、`_can_putInto_cache`、`_put2cache`、`_remove_self_from_cache`、`_free_nodeTree` 等）要求调用方持 `privateMutex`。public 方法用 `unique_lock` 包住整个操作，不要把它们改成内部递归加锁。
+- worker 只拿 `privateMutex` 并调已持锁的 private helper；不要在 worker 内调用会再加锁的 public `get_linkNode` / `free_nodeTree`。public 入口也不要持锁等 worker 或 join。
+- extC 外观（`lib_extC.cpp`）还多一把进程级 registry mutex：包装函数持它，再调用 Tree256 的 public 方法（Tree256 再拿 `privateMutex`）。此顺序是 registry → privateMutex。`destroy_tree` 把 `unique_ptr<Tree256>` 移出后释放 registry 锁，再在锁外析构，从而等 worker join。不要把 registry 锁传进 worker 或让 worker 回拿它。
+- 返回值失效规则：`get_linkNode` 返回树内裸 `treeNode*`，函数返回时已释放锁；缓存淘汰只清快捷表，不删节点，所以单看淘汰不会让它悬垂。但另一线程或之后的 `free_nodeTree` / 析构会删除节点，指针立即悬垂。没有 pin、引用计数或稳定节点句柄；并发 free 与使用返回值不是受支持的安全用法。`get_linkData` 返回 `dataP`，data 本身始终是用户的非拥有指针，用户负责其生存期。`get_linkNode` 的 extC 包装暂为 C++ only，不导出 C 符号。
+- 不要用“临时加个锁”替代生命周期设计：若需要跨线程安全返回节点，应做稳定句柄（索引+generation）或 pin/共管所有权。
 
-## 7. 测试清单
+## 6. 限制与未验证项
 
-加线程后至少补这些测试（当前没有）：
+- **每实例最多一个 worker**：无共享线程池/调度器；实例越多线程数线性增长。auto 开启时即使缓存长时间为空也启动线程，初始等待 16 秒。等待时间的 8/16/32/128 秒、0.86/0.75/0.5/0.3 阈值和 1.5/3/8 增速阈值是硬编码，未做系统调参。
+- 没有 TSAN、ASan（本机无 libasan），没有正式并发压力套件或 CI。历史上的临时探针覆盖了准入、命中、sweep、降级、auto worker、重复构造析构，不能据此声称任意并发安全。`test/` 是 2026-12-21 的 ignored 历史快照，不是当前证据。
+- 缓存淘汰的 broken-slot 修复不维护 `cache_usedSlots`；无 pin，无路径 revision/hash；同路径删后重建可能让旧链接解析新节点。这些是设计层限制，不是靠本文保证已修。
+- 时间戳用 libstdc++ 私有 `std::chrono::_V2::steady_clock` 类型，代码/测试不要假定跨标准库 ABI。
+- `_thread_loop` 与 `_thread_run_aCycle` 的返回/异常契约是内部事实；`get_backThread_alive` 只反映标志。`std::thread` 构造失败由构造函数重新抛出，调用方必须接住；不会静默降级。
+- 析构深层子树仍递归，可能栈溢出；后台淘汰不改变这一点。
 
-1. 空树、满缓存、单热节点、冷热混合下反复启动/析构，确认不崩、不泄漏；
-2. 构造后立刻析构，worker 还没进入循环就收到 stop；
-3. worker 正在 `_cache_eviction` 时主线程析构，确认 join 不死锁；
-4. 一个线程反复 `get_linkNode`，另一个线程反复 `free_nodeTree` / 重新链接，确认没有 use-after-free；
-5. 高频 `put_data` / `erase_data` 与淘汰并发，确认 `hitCounts_4beJumped` 和槽状态一致；
-6. 线程创建失败路径（可用注入/模拟）不会泄漏已分配数组；
-7. 压力测试下 worker 周期、CPU 占用、锁等待时间可接受。
+## 7. 复现入口
 
-本机没有 ASan；访问冲突可能被 WER 挂起而不是立刻退出，测试程序应安装 `SetUnhandledExceptionFilter` / `SetErrorMode(SEM_NOGPFAULTERRORBOX)` 以便拿到 `0xC0000005`。
+主源当前可用下列 flags 严格编译（本机 w64devkit GCC 14.2.0）：
 
-## 8. 常见错误对照表
+~~~powershell
+g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror smoke.cpp -o smoke.exe
+./smoke.exe
+g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror testMain.cpp -o testMain.exe
+./testMain.exe
+~~~
 
-| 错误写法 | 后果 | 正确做法 |
-|---|---|---|
-| 析构先锁 `privateMutex` 再 join | 死锁 | 先 stop + notify + join，再锁 |
-| worker 调用 `get_linkNode` / `free_nodeTree` | 递归加锁死锁 | 只调用要求持锁的 private helper |
-| 用 `sleep_for` 做周期 | 停止不及时、析构卡周期 | `wait_for` + 谓词 + `notify_all` |
-| 异常逃出线程函数 | `std::terminate` | worker 体 `try/catch (...)` |
-| 构造函数先起线程再分配数组 | worker 看到半初始化成员 | 最后启动 worker |
-| 把 `get_linkNode` 返回的裸指针当稳定句柄 | `free_nodeTree` 后悬垂 | 定义 pin/句柄/所有权，或限制单线程使用 |
-| 实例很多仍一树一线程 | 线程数爆炸 | 共享调度器/线程池，或显式开关 |
-
-## 9. 落地顺序建议
-
-1. 先让 `_cache_eviction` 有同步调用方（例如在 `_put2cache` 找不到空槽时调用一次），把淘汰策略跑通并补测试；
-2. 再引入 worker，但只做“定时调用已有的同步路径”，不改变淘汰语义；
-3. 最后处理返回指针/句柄的跨线程安全，必要时再设计 pin 或稳定句柄。
-
-不要第一步就同时改“淘汰策略 + 后台线程 + 返回指针语义”，否则出问题很难定位。
+`smoke.cpp` 的 target-side 场景覆盖阈值准入、缓存命中、重新 link 和缓存目标释放；`testMain.cpp` 是用户实验入口，带调试输出。C++20/Windows 的常规构建与这些测试不等价于并发正确性证明。文档和源码快照更新时，请同时核对 `_thread_loop` 的实际分支和 `classBasic.cpp` 行号。

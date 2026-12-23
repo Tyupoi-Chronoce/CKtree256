@@ -1,250 +1,140 @@
-# CKtree256 C API 设计草案（v0.1-draft）
+# CKtree256 extC API reference
 
-> 状态：设计草案，**未实现**；本文只记录方案，不修改 `Tree256`，也不提供 C ABI。
-> 日期：2026-11-16（基线更新；草案初稿 2026-11-13）
-> 基线：HEAD `d08cd08 v0.1.7T`；`classBasic.cpp` 是开发源（721 行 / SHA256 `ad23e0e0...874bc6`），`_4lib_work` / `lib` 已同步为当前库化拆分（2026-11-16）。
-> 注：当前工作区 `classBasic.cpp` 有未提交改动；本文以当前代码为准，未改动源码。
+Status: implemented public-facade reference, updated 2026-12-23. This document replaces the 2026-11-16 v0.1 design draft. That older draft described packed `uint64_t` handles, a fixed `CKTREE_MAX_INSTANCES`, `shared_ptr` storage and `cktree_*` status codes; none of that is the shipped interface. The current facade is in [lib_extC.cpp](../lib_extC.cpp) and the headers below.
 
-## 1. 目标与边界
+The implementation snapshot covered here was built from `classBasic.cpp` SHA-256 `b7965cb8...d051f`, `libs/_stack.h.cpp` SHA-256 `633f28f7...e1462`, and `lib_extC.cpp` SHA-256 `b583e322...0d8368`. Comments added to the headers after that build leave the ABI unchanged. Source line references point at `classBasic.cpp` as of this date; use the function names when lines drift.
 
-目标：在不重构 `Tree256` 类的前提下，给 C / FFI 调用方提供稳定的不透明句柄接口：
+## Header choice and ABI
 
-- 类实例由库内部注册表管理，C 侧只拿 handle；
-- C 侧不接触 `Tree256` 布局、`std::mutex`、`treeNode` 或任何 C++ 类型；
-- C++ 类接口保留为内部/开发接口，C ABI 是最终对外接口；
-- 每个 C 入口先校验 handle，再转发到类实例；
-- C++ 异常不允许穿过 C ABI。
-
-非目标（本版不做）：
-
-- 不包装 `get_linkNode`：它现在有 path 版入口，但返回裸 `treeNode*`，没有稳定 node 身份/存活期规则（见 `4.1`）；`link_node` 已有 path 版，但是否进入 v1 见开放问题。
-- C ABI v1 不包装 `free_nodeTree`（类里已实现，但 `freeData` / 删除粒度未定）；
-- 不解决路径失效、缓存淘汰/pin、持久化或跨进程；
-- 不把 C ABI 冻结为最终版本，先以 `CKTREE_C_API_VERSION 1` 为草案。
-
-## 2. 句柄方案
-
-### 2.1 需求
-
-句柄必须满足：
-
-1. 外部无法通过句柄直接解引用或改写库内对象；
-2. 伪造、随机、已销毁的句柄必须被拒绝；
-3. 销毁后槽位复用，旧句柄不能误操作新实例；
-4. 校验成本固定，不能每次调用线性扫描整个实例数组；
-5. 句柄在 C ABI 中是固定宽度类型，不依赖指针宽度。
-
-### 2.2 备选方案
-
-| 方案 | 校验 | 主要问题 |
+| File | Audience | Notes |
 |---|---|---|
-| `void*` = `Tree256*`，注册表查找 | 数组/哈希表 | 挡不住释放后地址复用；旧句柄可能变成新树；线性扫描 O(n) |
-| `void**` = `&slots[i]` | 固定数组范围 + 槽状态 | 槽复用后旧 handle 指向新实例；句柄不带 generation；`*handle` 还可被调用方改写 |
-| `uint64_t` = index + generation | 查固定槽表 | 推荐；无裸指针、旧 handle 永久失效、O(1) |
+| `CKtree256_extC.h` | C11 and C++17+ | C-first, explicit arguments. No default arguments, no default-member-initializer macros and no `<math.h>`. |
+| `CKtree256_extC.hpp` | C++17+ | Convenience form of the same ABI. C++ default arguments and initialization macros set the defaults listed below. Includes `<math.h>` for `NAN`. |
+| `lib/libCKtree256_extC.a` | Windows x86-64 build here | Static archive built with MinGW-w64 GCC 14.2.0. Link it after your source/object file. |
 
-结论：**最终 ABI 用 `uint64_t`，低 32 位放 `index + 1`，高 32 位放 `generation`，0 表示无效。** 不把 `Tree256*` 当句柄，也不把 `void**` 槽地址当最终 handle。
+Both headers guard distinct names, but declare the same structs and functions: **do not include both in one translation unit**. C compiles with a C compiler and can pass the resulting object to `g++` for the final link (`libCKtree256_extC.a` uses C++ runtime code).
 
-### 2.3 句柄编码
+All exported functions have C linkage except `get_linkNode`, whose definition deliberately has no `extern "C"`; it is temporarily C++-only. Its declaration lives after the `extern "C"` block and inside `#ifdef __cplusplus`. Do not write a C prototype for it or assume the other names are C++ mangled.
 
-~~~text
-bit 63..32 : generation (32-bit)
-bit 31..0  : index + 1 (0 保留给 invalid handle)
-~~~
+`node` is an opaque `struct CKtree256_treeNode *` for C and a `CKtree::treeNode *` alias for C++. `Type` is `void`. `nodeHandle` is a reserved struct layout; no function accepts or returns it in this version.
 
-- 槽位数组固定长度 `CKTREE_MAX_INSTANCES`，默认可以从 64 开始；数组不扩容，保证槽地址稳定。
-- 每个槽：`shared_ptr<Tree256> tree; uint32_t generation; bool alive;`。
-- `create` 找空闲槽，`generation++`（回绕时退役该槽或返回失败），分配实例，返回 `(generation << 32) | (index + 1)`。
-- `resolve` 先检查 `index < capacity`、`alive` 和 `generation` 完全一致，再复制 `shared_ptr` 给调用方。
-- `destroy` 在注册表锁内标记 `alive = false`、取出 `shared_ptr`，锁外释放；槽可复用，复用时 `generation` 递增，旧 handle 失效。
-- `generation` 回绕（约 2^32 次复用）时退役槽，避免旧 handle 偶然重新匹配。
+Natural struct layout on the shipped x86-64 build (checked with static_assert):
 
-### 2.4 为什么不复用 `void*` / `void**`
+| Type | sizeof | Meaning |
+|---|---:|---|
+| `TreeHandle_large` | 16 | An 8-byte `uint64_t generation`, a 4-byte `uint32_t slot_index`, plus 4 bytes of alignment padding. |
+| `result_bool` | 3 | `uint8_t progress; bool value; bool success;` |
+| `result_data` | 16 | `Type *value; uint8_t progress; bool success;` |
+| `result_node` | 16 | `node *value; uint8_t progress; bool success;` |
+| `result_double` | 16 | `double value; uint8_t progress; bool success;` |
+| `path_key` | 16 | `uint8_t *nodePath; size_t length;` |
 
-- `void*` = 实例地址：数组校验只能证明“这个地址现在在表里”，不能证明“调用方拿的是当前这一代”；地址被分配器复用后，旧句柄会静默操作新树。
-- `void**` = 槽地址：固定数组时范围校验是 O(1)，但句柄值本身不带 generation；槽内 generation 只能说明槽当前有效，不能说明调用方持有的是旧代。且外部可以写 `*handle`，库不能信任它。
-- 如果某个 FFI 强制要求 `void*`，只在最外层做 `(void*)(uintptr_t)handle` 的边界转换，仍不要把 `Tree256*` 放进去；整数↔指针转换是 implementation-defined，`uint64_t` 更干净。
+The headers do not default-initialize members in `CKtree256_extC.h`. Use `{}` in C++ or `{0}` in C for locally declared objects. The library returns initialized result fields. The archive is not a stable ABI across compilers, architectures or layouts; rebuild for another target rather than reusing the MinGW archive.
 
-## 3. 注册表与生命周期
+## Data and path contract
 
-### 3.1 槽表
+- A `path_key` is a byte span `nodePath[0 .. length-1]`, not a NUL-terminated string. The caller keeps the bytes readable for the whole call.
+- `nodePath == NULL && length == 0` is the root. `NULL` with a positive length is invalid. Any byte value, including `0x00`, is allowed inside the span.
+- The tree copies the **target** bytes passed to `link_node`; other path arguments are only read during the call.
+- A stored `Type*` is non-owning. `put_data` requires a non-NULL pointer but does not take ownership. A later `put_data` at the same key replaces the old pointer without freeing or copying the object. `erase_data` clears the stored pointer only. `free_nodeTree` and `destroy_tree` free tree nodes and copied paths, never the caller's data.
+- `get_data` succeeds with `value == NULL` when the node exists with no data; a missing node also returns `value == NULL` under `success == true`, so the two cases are not distinguishable in extC.
 
-~~~cpp
-struct Slot {
-    std::shared_ptr<Tree256> tree;
-    std::uint32_t generation = 0;
-    bool alive = false;
-};
+## Handles and registry lifecycle
 
-std::array<Slot, CKTREE_MAX_INSTANCES> g_slots;
-std::mutex g_registryMutex;
-~~~
+`TreeHandle_large` is passed by value. `generation` must be non-zero, and valid `slot_index` values are `1..capacity`; the slot at index 0 is not used. Handles come only from `new_tree`. Do not synthesize one or treat it as a persisted identifier: the generation is only meaningful in this process.
 
-- `create`：在锁内找空槽并预留；构造 `Tree256` 可能抛异常，必须捕获；失败返回 0，不留下半初始化槽。
-- `resolve`：锁内校验并复制 `shared_ptr`，锁外调用类方法；不要持注册表锁执行 `put/get`，否则所有实例被串行化。
-- `destroy`：锁内移除并取走 `shared_ptr`，锁外释放；正在执行的调用持有自己的 `shared_ptr`，对象不会 UAF。
-- 同一实例的并发调用由 `Tree256` 内部的 `privateMutex` 串行化；C wrapper 不再加第二把实例锁。
+```c
+bool init(size_t max_tree_size);
+TreeHandle_large new_tree(size_t HVcache_size, bool auto_cache_eviction,
+                          bool speedUp_with_fast_stack, bool print_debug_info);
+bool destroy_tree(TreeHandle_large tree);
+size_t live_tree_count(void);
+size_t get_capacity(void);
+```
 
-### 3.2 线程安全边界
+- **`init(max_tree_size)`** (default 65535 in the `.hpp`) is the one-time setup of the process-global registry. Valid capacity is `1..UINT32_MAX-1`. On the first success it allocates slots `1..max_tree_size` and a free-index stack; allocation and initialization are completed before state becomes initialized. It returns false on an invalid capacity or allocation failure and leaves the registry retryable. Once initialized, a valid later call returns true without resizing; a different valid capacity is ignored. There is no reset/resize API and the registry outlives all trees.
+- **`new_tree(...)`** returns a zero handle (`{0,0}`) on failure. If no `init` has succeeded it first performs `init(65535)`. If all tree slots are live it returns zero. On success it pops one index, advances that slot's generation (skipping zero), constructs a `Tree256`, and returns `{generation, index}`. A constructor/allocation exception is caught; the slot, stack and live count remain unchanged. `HVcache_size` is passed to Tree256, which clamps it to at least `HVcache_minSize` (255). The `.hpp` defaults are `(255, false, true, false)`: the extC construction default for `speedUp_with_fast_stack` is **true**, while the direct C++ `Tree256` constructor default is **false**. `print_debug_info` enables diagnostic output.
+- **`destroy_tree(tree)`** validates the handle under the registry mutex and returns false for zero/malformed, stale, already-destroyed or out-of-range handles. A matching live slot is detached; its generation is advanced on next use and its index is pushed back unless the generation is already `UINT64_MAX`. Its `Tree256` destructor runs outside the registry mutex. Destruction recursively removes nodes, copied paths and cache state and stops the worker thread if present; it never frees user data pointers and leaves the registry capacity/initialized state unchanged. A destroyed handle can still pass the basic shape check but fails the live generation check, so its next wrapper result has `progress == 1`.
+- **`live_tree_count()`** returns the current live count; **`get_capacity()`** returns the configured maximum number of live trees (0 before successful `init`). Neither is the per-tree HVcache size. Both take the registry lock.
 
-- `Tree256` 自己的锁保护树结构和缓存；
-- 注册表锁只保护 `slots`、`alive`、`generation` 和 `tree` 指针；
-- `destroy` 与 `get/put` 并发：已拿到 `shared_ptr` 的调用允许完成；后续 `resolve` 失败；
-- 不承诺 `destroy` 会中断正在执行的调用；需要“立即取消”要另加取消机制。
+The registry uses slot reuse and generations to reject old handles. A generation value of `UINT64_MAX` is retired rather than wrapped to zero. The index space is finite and the registry is process-wide; there is no multi-process handle or stable node handle.
 
-## 4. C ABI 草案
+## Result structs and error semantics
 
-### 4.1 当前代码约束
+All operation wrappers below (from `createChildren` through `is_backThread_alive`, including the C++-only `get_linkNode`) return a `result_*` object instead of throwing. Fields:
 
-- `link_node` 现在有 path 版目标入口（`classBasic.cpp:659`）；`get_linkNode` 也改成 path 输入（`classBasic.cpp:676`），但返回裸 `treeNode*`（内部私有解析在 `classBasic.cpp:432`），没有稳定 node handle/存活期规则；C 侧虽然能“读写链接”，仍无法安全地把返回节点交给调用方长期持有，所以 v1 不包含 link。`link_node` 复制目标路径时用抛异常的 `new`（`classBasic.cpp:403`），分配失败会抛 `std::bad_alloc`；v1.1 若包装它，C 入口必须捕获并映射为 `CKTREE_ERR_NO_MEMORY`。
-- `free_nodeTree` 已实现（`classBasic.cpp:692`），会递归释放子树、external path 和节点自己的缓存槽；但它不释放 `dataP`，也不允许释放根节点。`put_data` 的 `dataP` 是非拥有指针（`classBasic.cpp:32`；`put_data` 在 `:600`，`get_data` 在 `:620`），`freeData` 和删除粒度未定，所以 C 层只提供整树 `destroy`。
-- 当前 `get_data` 对“路径缺失”和“节点存在但无 data”都返回 `nullptr`；C 层第一版继承这个限制，不假装能区分。
-- `smoke.cpp` 已覆盖当前 public API：root/key/prefix/embedded 0/invalid args/createChildren/link_node 参数检查与成功路径复制/get_linkNode 路径读取/重复跳转/relink/free_nodeTree；不覆盖私有 `_cache_eviction`（没有调用方）、pin、并发和分配失败。`testMain.cpp` 已移交作者作为自用实测入口。README 和本文已按当前 API 更新；`_4lib_work` / `lib` 已同步为当前拆分，但 C ABI 本身仍未实现。
+- `progress == 0`: basic handle-shape validation failed. This includes an invalid/zero `slot_index` or zero generation, or a nonzero index beyond the registry capacity (capacity is zero before initialization). No lock-protected slot lookup was attempted.
+- `progress == 1`: the handle shape passed, but the registry is not initialized, the slot has no live tree, or its generation does not match. This is the value for a stale/destroyed handle or a reused slot.
+- `progress == 2`: the slot check passed and the underlying `Tree256` method was reached.
+- `success == true`: that method was reached and returned normally. You must then read `value`: `false`, `NULL` or `0.0` can be a valid result.
+- `success == false`: the method was not reached, or an ordinary C++ exception was caught after it was reached (`progress == 2` in the latter case). The wrapper returns default fields: `value` false for `result_bool`, NULL for `result_data`/`result_node`, NaN for `result_double`; `success` false. Read `value` only when `success` is true.
+- `progress` and `success` are per-call diagnostics only. They are not stored and do not replace checking `value`.
 
-### 4.2 C 头文件草案
+Every handle-based wrapper acquires the **single process-wide registry mutex** before checking the slot and holds it through the underlying Tree256 call. Calls on different trees are therefore serialized in extC. `destroy_tree` releases that lock before running the tree destructor. `Tree256` in turn holds its per-instance `privateMutex` for a call. `init`, `new_tree`, `destroy_tree`, `live_tree_count` and `get_capacity` take the registry lock but do not return `result_*`.
 
-~~~c
-#ifndef CKTREE256_C_H
-#define CKTREE256_C_H
+Ordinary exceptions from the protected lookup/call area are caught inside each result wrapper. This does not turn fatal signals or stack overflow into result codes, and `new_tree`/`init` catch allocation errors to report failure values. There is no detailed error code (for example, allocation failure and invalid input can both show up as `value == false`).
 
-#include <stddef.h>
-#include <stdint.h>
+## Function reference
 
-#ifdef __cplusplus
-extern "C" {
-#endif
+```c
+result_bool createChildren(TreeHandle_large tree, path_key key);
+result_bool put_data(TreeHandle_large tree, path_key key, Type* dataGP);
+result_data get_data(TreeHandle_large tree, path_key key);
+result_bool erase_data(TreeHandle_large tree, path_key key);
+result_bool link_node(TreeHandle_large tree, path_key dst_key, path_key link_key);
+result_data get_linkData(TreeHandle_large tree, path_key key, size_t jump_times);
+result_bool free_nodeTree(TreeHandle_large tree, path_key key);
+result_bool cache_eviction(TreeHandle_large tree, bool sweep,
+                           bool hit_downGrade, uint8_t penalty_value);
+result_double cache_hit_rate(TreeHandle_large tree);
+result_bool is_backThread_alive(TreeHandle_large tree);
+result_node get_linkNode(TreeHandle_large tree, path_key key); /* C++ only */
+```
 
-#define CKTREE_C_API_VERSION 1
+The `.hpp` defaults are: `get_linkData(..., jump_times=1)` and `cache_eviction(..., false, false, 8u)`. The `.h` caller writes all arguments, for example `get_linkData(t, k, 1)` and `cache_eviction(t, false, false, 8u)`.
 
-#if defined(_WIN32)
-#  if defined(CKTREE_BUILD_DLL)
-#    define CKTREE_API __declspec(dllexport)
-#  elif defined(CKTREE_USE_DLL)
-#    define CKTREE_API __declspec(dllimport)
-#  else
-#    define CKTREE_API
-#  endif
-#else
-#  define CKTREE_API
-#endif
+- **`createChildren(tree, key)`**: `key` must address an existing node (root is the empty span). Allocates a 256-null-pointer child array if absent and returns `value == true`; if it already exists it does nothing and still returns true. Missing node or allocation failure returns false. It does not create intermediate nodes.
+- **`put_data(tree, key, dataGP)`**: rejects `dataGP == NULL` (value false). Otherwise creates missing intermediate nodes (the empty key writes the root) and stores the non-owning pointer. Returns value true when stored. Overwriting does not free the old object. Allocation failure is reported as caught exception (`success == false`), not as a completed value=false call; there is no strong rollback guarantee for partially created ancestors.
+- **`get_data(tree, key)`**: returns the stored pointer, or NULL for a missing node or node without data. Empty key addresses root. The returned pointer is borrowed.
+- **`erase_data(tree, key)`**: clears the stored data pointer of an existing node and returns value true (including when it was already NULL); a missing node returns false. It never prunes nodes or links.
+- **`link_node(tree, dst_key, link_key)`**: both source and target nodes must exist now. Copies the target byte path (caller may overwrite its buffer after returning) and attaches it to the source; replacing an existing link frees that old copy. Missing nodes, invalid arguments or allocation failure return value false. The target is not pinned; if it is later freed the link becomes unresolved. A copied path has no revision or content hash: if a new node later occupies the same path, the old link resolves to it.
+- **`get_linkNode(tree, key)`** (C++ only): resolves one link from the existing source and returns `result_node.value` as a borrowed raw node pointer; null when there is no link, the target is missing, or the source is missing. It increments the target hit count (and link-jump statistics); repeated hits may admit the target to the cache. The pointer is invalid after that target is freed or the owning `Tree256` is destroyed. There is no nodeHandle or public pin operation. It intentionally has no C symbol in this revision.
+- **`get_linkData(tree, key, jump_times)`**: starts at `key`; with `jump_times == 0` returns the source node's data directly, otherwise follows exactly that many links and returns data at the final node. Returns NULL if any node/link is missing or terminal data is absent. Each followed link updates cache statistics. Cost is linear in `jump_times`.
+- **`free_nodeTree(tree, key)`**: requires an existing non-root node; frees the whole subtree, copied external paths and related cache state, but never data pointers. Value true for a removed leaf/subtree; false for the root, a missing node or an invalid path. Recursive: deep subtrees risk stack overflow. Other surviving links pointing into the subtree stop resolving.
+- **`cache_eviction(tree, sweep, hit_downGrade, penalty_value)`**: manual cache maintenance. If the tree was constructed with `auto_cache_eviction == true`, it does nothing and returns value false. Otherwise: `hit_downGrade` scales every live hit count by 0.8 with integer truncation; `sweep` evicts entries whose resulting count is at most 15; if `sweep` removed none and the table is full, it evicts the single least-hit entry. Each evicted entry's count is reduced by `penalty_value` with floor zero. Value true iff at least one entry was evicted. The function also repairs malformed alive/pointer slots; such repair does not update `cache_usedSlots` (known limitation).
+- **`cache_hit_rate(tree)`**: returns `cacheHit_timesCount / linkJump_timesCount` as a double in [0,1], or 0.0 when no link jump has occurred. This is cumulative since construction, not a recent-window rate.
+- **`is_backThread_alive(tree)`**: wraps `Tree256::get_backThread_alive()`, which is true only when `auto_cache_eviction` was enabled and `backThread_failed` is false. It is a status flag, not an operating-system liveness check; it does not say whether the worker is keeping up. With automatic eviction off the value is false.
 
-typedef uint64_t cktree_handle;
-typedef int cktree_status;
+## Minimal C example
 
-#define CKTREE_INVALID_HANDLE 0
+```c
+#include "CKtree256_extC.h"
 
-#define CKTREE_OK                    0
-#define CKTREE_ERR_INVALID_HANDLE    1
-#define CKTREE_ERR_INVALID_ARGUMENT  2
-#define CKTREE_ERR_NO_MEMORY         3
-#define CKTREE_ERR_CAPACITY          4
-#define CKTREE_ERR_NOT_FOUND         5
-#define CKTREE_ERR_INTERNAL          6
+int main(void) {
+    if (!init(8)) { return 1; }
+    TreeHandle_large tree = new_tree(255, false, true, false);
+    if (tree.generation == 0) { return 2; }
 
-CKTREE_API uint32_t cktree_c_api_version(void);
+    uint8_t bytes[] = { 'a', 0x00, 'b' };
+    path_key key = { bytes, sizeof bytes };
+    int payload = 42;
+    result_bool stored = put_data(tree, key, &payload);
+    if (!stored.success || !stored.value) { destroy_tree(tree); return 3; }
 
-CKTREE_API cktree_handle cktree_create(size_t cache_slots);
-CKTREE_API cktree_status cktree_destroy(cktree_handle handle);
-
-CKTREE_API cktree_status cktree_put(cktree_handle handle,
-                                    const uint8_t* key,
-                                    size_t key_len,
-                                    void* data);
-
-CKTREE_API cktree_status cktree_get(cktree_handle handle,
-                                    const uint8_t* key,
-                                    size_t key_len,
-                                    void** out_data);
-
-CKTREE_API cktree_status cktree_erase(cktree_handle handle,
-                                      const uint8_t* key,
-                                      size_t key_len);
-
-CKTREE_API cktree_status cktree_create_children(cktree_handle handle,
-                                                const uint8_t* key,
-                                                size_t key_len);
-
-#ifdef __cplusplus
+    result_data got = get_data(tree, key);
+    if (!got.success || got.value != &payload) { destroy_tree(tree); return 4; }
+    return destroy_tree(tree) ? 0 : 5;
 }
-#endif
+```
 
-#endif /* CKTREE256_C_H */
-~~~
+This example follows the explicit-argument `CKtree256_extC.h`. The `.hpp` would allow `new_tree()` and `init()` without arguments. The C source compiles as C11; the resulting object links with the C++ driver because the archive contains C++ code.
 
-### 4.3 语义约定
+## Boundary checklist before using extC
 
-- `cktree_create(cache_slots)`：失败返回 0；实例数满返回 0，不设置全局错误（是否加 `cktree_last_error` 见开放问题）。
-- `cktree_destroy`：销毁整棵树和节点；不释放 `data`（树从未拥有 data）；无效/已销毁 handle 返回 `CKTREE_ERR_INVALID_HANDLE`。
-- `cktree_put`：`data == nullptr` 返回 `CKTREE_ERR_INVALID_ARGUMENT`；重复 put 只覆盖指针，不释放旧 data。
-- `cktree_get`：`out_data` 不能为空；找不到时返回 `CKTREE_OK` 且 `*out_data = nullptr`（与当前类语义一致，不区分 missing/no-data）。
-- `cktree_erase`：找不到返回 `CKTREE_ERR_NOT_FOUND`；成功清除 data 并返回 OK。
-- `cktree_create_children`：已存在子数组时幂等成功；路径不存在返回 `CKTREE_ERR_NOT_FOUND`。
-- key 为 `nullptr + len == 0` 表示根；`nullptr + len > 0` 非法；非空 key 的 `len` 是唯一路径长度，不依赖 C 字符串终止符。
-- 所有 `cktree_handle` 参数先校验；无效 handle 不进入 `Tree256`，不解引用任何旧指针。
-
-### 4.4 异常与错误
-
-- 所有 C 入口用 `try/catch` 包住：`std::bad_alloc` → `CKTREE_ERR_NO_MEMORY`；其他异常 → `CKTREE_ERR_INTERNAL`；C++ 异常不得穿过 C ABI。
-- 如果 v1.1 包装 `link_node`，其路径复制可能抛 `std::bad_alloc`，`cktree_link_path` 必须捕获并映射为 `CKTREE_ERR_NO_MEMORY`。
-- `cktree_create` 返回句柄而不是 status，因此内存不足/容量满都只能返回 0；如果需要细分，加 `cktree_last_error()`（线程局部），本版先不做。
-- 不放 `bool` 到 ABI；status 用 `int` + 宏常量，避免 C enum 宽度差异。
-
-## 5. 构建与目录
-
-建议文件布局：
-
-~~~text
-_4lib_work/CKtree256_c.h      C 公开头文件（或放 lib/）
-_4lib_work/CKtree256_c.cpp    C ABI 实现，include CKtree256.hpp
-lib/CKtree256_c.h             对外分发的头文件副本
-lib/libCKtree256_c.a          可选：独立 C ABI 静态库
-~~~
-
-- C ABI 与 C++ 类实现分离；`CKtree256.hpp` 不暴露给 C 调用方。
-- 可以合并进现有 `lib/libCKtree256.a`，但推荐单独 `libCKtree256_c.a`，让 C 调用方明确链接的是 C 层；是否合并留到实现时定。
-- C 调用方用 C 编译器编译；最终链接仍需 C++ 运行时（MinGW 下用 `g++` 链接，或显式 `-lstdc++`）。
-- 如果做 DLL，C 符号用 `__declspec(dllexport/dllimport)`；C++ 符号可以隐藏，C ABI 是唯一稳定入口。
-- 预留 `CKTREE_C_API_VERSION`；任何破坏性语义变更升版本。
-
-## 6. 第一版范围
-
-包含：
-
-- `create / destroy / put / get / erase / create_children / c_api_version`。
-
-暂不包含：
-
-- `get_linkNode`：path 版读取已存在，但返回裸 `treeNode*`；在稳定 node handle/存活期规则确定前，不进入 v1。`link_node` 的 path 版可在 v1.1 包 `cktree_link_path`。
-- `free_nodeTree`：虽然类里已实现，C ABI v1 仍不包装；先定 data deleter、单节点/子树粒度和缓存/外链失效。
-- 缓存淘汰/pin、持久化、跨进程、节点压缩。
-
-## 7. 测试计划（实现时）
-
-1. C 编译器（`gcc -std=c11`）单独 include `CKtree256_c.h`，确认头文件没有 C++ 类型。
-2. `create/destroy` 基本生命周期；`destroy` 后旧 handle 必须返回 `INVALID_HANDLE`。
-3. `destroy` 后创建新实例复用槽，旧 handle 仍然失败（generation 校验）。
-4. 容量满：连续 `create` 到上限，下一次返回 0；`destroy` 后可复用。
-5. `put/get/erase`：根、空 key、嵌入 0、重复 put、缺失路径、`nullptr + len > 0`、空 data。
-6. `get` 的 `out_data == nullptr` 参数校验；missing/no-data 都返回 OK + null。
-7. 数据所有权：destroy 不释放 data；重复 put 不释放旧 data。
-8. 并发：一个线程重复 `get`，另一个线程 `destroy`，不得崩溃/泄漏（可先做压力 smoke，不引入测试框架）。
-9. 资源：ASan 不可用（本机已知），用计数/probe 或 Valgrind 替代；析构后无泄漏/无挂起。
-
-## 8. 开放问题
-
-- `CKTREE_MAX_INSTANCES` 默认值；固定容量还是可配置容量。
-- `generation` 32 位回绕策略：退役槽/失败/更宽字段。
-- `cktree_create` 失败是否需要 `cktree_last_error`；错误信息是否线程局部。
-- 是否必须支持 `void*` handle 的 FFI；如果必须，是否接受边界转换。
-- 独立 `libCKtree256_c.a` 还是合并进现有 `libCKtree256.a`。
-- 命名前缀用 `cktree_` 还是 `CKtree_`；DLL 名称和导出宏。
-- 已存在的 path 版 `link_node` 是否在 v1 包成 `cktree_link_path`；`get_linkNode` 的 path 读取已经存在，但何时补稳定节点身份（`node_id/generation`）和返回指针存活期规则仍未定。
-- `free_nodeTree` 的 data deleter 回调、子树/单节点语义、缓存和外链失效。
-- 是否需要 C11 `stdbool`/`bool`；本草案统一用 `int` 返回状态。
-- 是否需要 ABI 兼容性测试（C 调用方 + C++ 库/不同编译器）。
-
-## 9. 实施状态
-
-- **未实现**；本文只作为后续实现的设计基线。
-- 未修改 `classBasic.cpp`；`_4lib_work` / `lib` 已于 2026-11-16 同步为当前 C++ 类接口的库化拆分；没有新增 C 头文件/实现文件。
-- `smoke.cpp` 已更新为当前 public API 的冒烟测试，覆盖 `link_node` / `get_linkNode`、重复跳转、relink 和缓存中目标释放；仍不覆盖私有 `_cache_eviction`、pin 和并发；`testMain.cpp` 归作者自用。
-- 启动条件：需要 C/FFI 调用方，或准备冻结对外 ABI；在此之前优先补稳定 node handle/身份、路径失效校验和 `free_nodeTree` 的 data deleter 语义。
+- No persistence: the registry and handles are process-local, and no serialization exists. A path is a tree coordinate, not a persistent identifier across node deletion/reuse.
+- No stable node handle or pin operation; `get_linkNode` is borrowed and C++-only. `nodeHandle` is only reserved.
+- All trees share the extC registry lock, so one long-running call blocks unrelated trees at this facade. The C++ class directly has only its per-instance lock.
+- The registry cannot be reset or resized. `init` is not a per-call operation and `destroy_tree` does not reset it.
+- Error reporting is coarse (`result.success/value/progress`), not a typed status enum. Allocation failures in C++ API entries can throw `std::bad_alloc`.
+- Cache policies are experimental. Hit rate is cumulative. `cache_usedSlots` accounting during malformed-slot repair is not consistent yet.
+- Tested on 2026-12-23: C11 and C++20 strict header syntax, and temporary C/C++ consumers against the archive covering the wrappers and lifecycle. ASan, TSAN and 32-bit/MSVC ABIs were not tested. Tests are not checked in.

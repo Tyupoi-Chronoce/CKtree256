@@ -1,20 +1,36 @@
-#include <cstdint>
-#include <cstring>
-#include <cmath>
-#include <algorithm>
-#include <mutex>
-#include <new>
-#include <memory>
+# include <cstdint>
+# include <cstring>
+# include <cmath>
+# include <algorithm>
+# include <mutex>
+# include <new>
+# include <memory>
+# include <thread>
+# include <iostream>
+# include <cstdio>
+# include <atomic>
+# include <condition_variable>
+
+#include "libs/_stack.h.cpp"
 
 
 
 namespace CKtree
 {
 
+    typedef void Type;
+    typedef _Float16 float16_t;
+    typedef float float32_t;
+    typedef double float64_t;
+
+    typedef std::chrono::_V2::steady_clock::time_point time_point;
+
     static const size_t children_size = 256;
     static const size_t HVcache_minSize = 0xff;
     static const uint32_t minCounts_move2cache = 0x0f; // just can while tha bigger than it
     static const uint32_t deadNum_32u = 0xdeadc01d;
+
+    static std::atomic<size_t> _tree_IDG = 0;
 
     static uint32_t _nextCacheGeneration(uint32_t generation)
     {
@@ -23,24 +39,43 @@ namespace CKtree
     }
 
 
+    /**/
+    struct node
+    {
+        node **childFP;
+        node **parentNodeP;
+    };
+
     /*
         the basic node of the tree;
         the status of the linkNode will be maintained at the next visit runtime;
     */
     struct treeNode
     {
-        void *dataP = nullptr; // data is from the user, so must be released by the user and the type ofit is user's responsibility
+        Type* dataP = nullptr; // data is from the user, so must be released by the user and the type ofit is user's responsibility
         treeNode **childFP = nullptr;
+        //treeNode **parentNodeP = nullptr;
+        size_t length_externaRelatedlLink_nodePath = 0; // nomal length of array
         uint8_t *externalRelatedLink_nodePathP = nullptr;
-        bool has_externalLink = false;
-        bool is_linkNode_targetCached = false; // for the externalRelatedLink_node
-        bool self_in_cache = false;
         uint32_t linkNode_cacheIndex = 0; // index ==0 -> nullptr(cached not), for the externalRelatedLink_node, too
         uint32_t linkNode_cacheGeneration = 0; // cache-slot generation this index referred to
         uint32_t hitCounts_4beJumped = 0; // how many times this node was hit as a jump target
         uint32_t self_cacheIndex = 0;
-        size_t length_externaRelatedlLink_nodePath = 0; // nomal length of array
-        //uint64_t node_id;
+        bool has_externalLink = false;
+        bool is_linkNode_targetCached = false; // for the externalRelatedLink_node
+        bool self_in_cache = false;
+        uint8_t __CKG_placeHolders[5] = {0xde, 0xad, 0xde, 0xfe, 0xed};
+    };
+
+    /*
+        the node tha try to save memory;
+        has nothing except points of the parent and children;
+        cant put the node to the cache;
+    */
+    struct nullNode : public node
+    {
+        treeNode **childFP = nullptr;
+        treeNode **parentNodeP = nullptr;
     };
 
     struct resData_32u
@@ -49,26 +84,54 @@ namespace CKtree
         bool is_valid = false;
         bool is_new = false;
     };
-    struct resData_sizet
-    {
-        size_t value = 0;
-        bool is_valid = false;
-    };
 
+    struct path_key
+    {
+        uint8_t *nodePathP;
+        size_t length;
+    };
 
     class Tree256
     {
     private:
         treeNode *rootNodeP;
         uint64_t visited_timesCount = 0; // just count for data I/O
+        uint64_t linkJump_timesCount = 0;
+        uint64_t cacheHit_timesCount = 0;
         size_t size0f_HVcache;
+        size_t treeID;
         treeNode **HVcache_nodeP; // length -> size +1
         bool *HVcache_aliveState;
         uint32_t *HVcache_generation; // one generation per slot; changes on every assign/clear
+        _stack<size_t> HVcache_freeSlots_stack; // save index of free slots
+
+        bool auto_cache_eviction;
+        bool speedUp_with_HVcacheStack;
+        bool enabled_output_debugInfo;
 
         treeNode **tempNodeP_4easyFind = nullptr;
 
         std::mutex privateMutex;
+        std::condition_variable backThread_CV;
+
+        std::thread back_thread;
+        bool backThread_stopRepuested = false;
+        bool backThread_evictionRequested = false;
+        bool backThread_failed = false;
+        bool cache_underPressure = false;
+        size_t cache_usedSlots = 0;
+        uint64_t cache_admissionFailures = 0;
+
+        void _print_general_debugInfo()
+        {
+            std::cout << "[Tree 256 0x" << std::hex << treeID << std::dec << "] current status... " << std::endl;
+            std::cout << "<Visited times> " << visited_timesCount << std::endl;
+            std::cout << "<Link jump times> " << linkJump_timesCount << std::endl;
+            std::cout << "<Cache hit times> " << cacheHit_timesCount << std::endl;
+            std::cout << "<Cache hit rate> " << ((linkJump_timesCount == 0) ? 0 : (double)cacheHit_timesCount/linkJump_timesCount) << std::endl;
+            if (speedUp_with_HVcacheStack) {std::cout << "<HVcache freeSlotsStack size> " << HVcache_freeSlots_stack.get_stack_size() << std::endl; }
+            std::cout << "<HVcache used slots> " << cache_usedSlots << std::endl;
+        }
 
         /*
             input-- a pointer pointed to a node
@@ -81,35 +144,92 @@ namespace CKtree
         resData_32u _can_putInto_cache(treeNode** nodeP=nullptr)
         {
             resData_32u res;
-            if (nodeP == nullptr || *nodeP == nullptr) {return res; } // cant
+            resData_stack<size_t> res_stack;
+            if (nodeP == nullptr || *nodeP == nullptr) {return res; } // cant in default
+            treeNode *node = *nodeP;
 
-            for (size_t index =1; index <= size0f_HVcache; ++index)
+            if (speedUp_with_HVcacheStack)
             {
-                if (*nodeP == HVcache_nodeP[index]) // check if it's already in the cache
+                if (node->self_in_cache)
                 {
-                    res.value32u = static_cast<uint32_t>(index);
-                    res.is_valid = true;
-                    res.is_new = false;
-                    break;
+                    size_t index = node->self_cacheIndex;
+                    if (index >= 1 && index <= size0f_HVcache &&
+                        node == HVcache_nodeP[index] && HVcache_aliveState[index]) // check if it's already in the cache
+                    {
+                        res.value32u = node->self_cacheIndex;
+                        res.is_valid = true;
+                        res.is_new = false;
+                        goto can_put;
+                    }
+                    if (index >= 1 && index <= size0f_HVcache && node == HVcache_nodeP[index])
+                    {
+                        HVcache_nodeP[index] = nullptr;
+                        HVcache_aliveState[index] = false;
+                    }
+                    node->self_in_cache = false;
+                    node->self_cacheIndex = 0;
                 }
-                else if (HVcache_aliveState[index] == false && res.is_valid == false) // check if there's a free slot
+                res_stack = HVcache_freeSlots_stack.pop();
+                if (res_stack.isValid && !res.is_valid)
                 {
-                    res.value32u = static_cast<uint32_t>(index);
-                    res.is_valid = true;
+                    size_t index = res_stack.data;
+                    if (index >= 1 && index <= size0f_HVcache &&
+                        !HVcache_aliveState[index] && HVcache_nodeP[index] == nullptr) // check if there's a free slot
+                    {
+                        res.value32u = static_cast<uint32_t>(index);
+                        res.is_valid = true;
+                    }
                 }
             }
+            if (!res.is_valid)
+            {
+                for (size_t index =1; index <= size0f_HVcache; ++index)
+                {
+                    if (HVcache_aliveState[index] && node == HVcache_nodeP[index]) // check if it's already in the cache
+                    {
+                        res.value32u = static_cast<uint32_t>(index);
+                        res.is_valid = true;
+                        res.is_new = false;
+                        break;
+                    }
+                    else if (HVcache_aliveState[index] == false && res.is_valid == false) // check if there's a free slot
+                    {
+                        res.value32u = static_cast<uint32_t>(index);
+                        res.is_valid = true;
+                    }
+                }
+                if (!res.is_valid) // no free slot
+                {
+                    if (auto_cache_eviction)
+                    {
+                        ++cache_admissionFailures;
+                        backThread_evictionRequested = true;
+                        backThread_CV.notify_one();
+                    }
+                }
+            }
+            can_put:
             if (res.is_valid) // can put it in
             {
                 const uint32_t index = res.value32u;
                 if (!HVcache_aliveState[index] || HVcache_nodeP[index] != *nodeP)
                 {
-                    HVcache_nodeP[index] = *nodeP;
+                    HVcache_nodeP[index] = node;
                     HVcache_aliveState[index] = true;
                     HVcache_generation[index] = _nextCacheGeneration(HVcache_generation[index]);
                     res.is_new = true;
+                    ++cache_usedSlots;
                 }
-                (*nodeP)->self_in_cache = true;
-                (*nodeP)->self_cacheIndex = index;
+                node->self_in_cache = true;
+                node->self_cacheIndex = index;
+            }
+
+            if (enabled_output_debugInfo)
+            {
+                std::cout << "[Tree 256] try to put a node into HVcache..." << std::endl;
+                std::cout << "<Put into cache> " << (res.is_valid ? "success" : "failed") << std::endl;
+                std::cout << "<Already in cache> " << (res.is_new ? "no" : "yes") << std::endl;
+                _print_general_debugInfo();
             }
             return res;
         }
@@ -139,6 +259,14 @@ namespace CKtree
             HVcache_aliveState[cacheIndex] = false;
             HVcache_nodeP[cacheIndex] = nullptr;
             HVcache_generation[cacheIndex] = _nextCacheGeneration(HVcache_generation[cacheIndex]);
+            --cache_usedSlots;
+
+            if (speedUp_with_HVcacheStack) {HVcache_freeSlots_stack.push(cacheIndex); }
+            if (enabled_output_debugInfo)
+            {
+                std::cout << "[Tree 256] remove a node from HVcache..." << std::endl;
+                _print_general_debugInfo();
+            }
             return true;
         }
 
@@ -156,6 +284,11 @@ namespace CKtree
             node->is_linkNode_targetCached = false;
             node->linkNode_cacheIndex = 0;
             node->linkNode_cacheGeneration = 0;
+            if (enabled_output_debugInfo)
+            {
+                std::cout << "[Tree 256] clear the linknode's cache state..." << std::endl;
+                _print_general_debugInfo();
+            }
             return hadRecord;
         }
 
@@ -214,6 +347,97 @@ namespace CKtree
         }
 
         /*
+            input-- bools tha determines whether to perform the sweep operation and the downrade operation, uint8 tha as a penalty for be evicted
+            output-- true if there're some nodes was evicted, or false
+            do what-- traverse the cache and decide whether to evict some nodes
+            tips-- the hit counts of nodes more than the minCount will not be evicted;
+                -- if the hit_downGrade mode on, the hit counts of nodes will sub 20% before comparing with the minCount;
+                -- if the slots of cache is full and no nodes was evicted in first traversal, will evict the node with the least hit counts;
+                -- if a node was evicted, the hit counts of it will sub the penalty value;
+                -- if the alive state of a slot is false, the pointer of this slot will be set to nullptr;
+                -- if the pointer of a slot is nullptr, the alive state of this slot will be set to false;
+                -- caller must hold the private lock;
+        */
+        bool _cache_eviction(bool sweep=false, bool hit_downGrade=false, uint8_t penalty=8u)
+        {
+            bool result = false, isFull = true;
+            treeNode *leastNode = nullptr;
+            uint32_t leastCount = UINT32_MAX;
+            size_t evictedNodes_counts = 0;
+            for (size_t index =1; index <= size0f_HVcache; ++index)
+            {
+                // broken slots -> fix and use as free slots
+                if (!HVcache_aliveState[index])
+                {
+                    if (HVcache_nodeP[index] != nullptr)
+                    {
+                        HVcache_nodeP[index] = nullptr;
+                        HVcache_generation[index] = _nextCacheGeneration(HVcache_generation[index]);
+                        if (speedUp_with_HVcacheStack && !HVcache_freeSlots_stack.search_if_inStack(index)) {HVcache_freeSlots_stack.push(index); }
+                    }
+                    isFull = false;
+                    continue;
+                }
+                if (HVcache_nodeP[index] == nullptr)
+                {
+                    if (HVcache_aliveState[index])
+                    {
+                        HVcache_aliveState[index] = false;
+                        HVcache_generation[index] = _nextCacheGeneration(HVcache_generation[index]);
+                        if (speedUp_with_HVcacheStack && !HVcache_freeSlots_stack.search_if_inStack(index)) {HVcache_freeSlots_stack.push(index); }
+                    }
+                    isFull = false;
+                    continue;
+                }
+
+                // the node is valid
+                treeNode *node = HVcache_nodeP[index];
+                if (hit_downGrade) {node->hitCounts_4beJumped *= 0.8; }
+                if (sweep && node->hitCounts_4beJumped <= minCounts_move2cache)
+                {
+                    bool resBT = _remove_self_from_cache(node);
+                    if (!resBT) {continue; }
+                    node->hitCounts_4beJumped = (node->hitCounts_4beJumped <= penalty) ? 0 : node->hitCounts_4beJumped - penalty;
+                    result = true;
+                    ++evictedNodes_counts;
+                    continue;
+                }
+
+                // the node had not be evicted
+                if (leastNode == nullptr)
+                {
+                    leastCount = node->hitCounts_4beJumped;
+                    leastNode = node;
+                }
+                else if (node->hitCounts_4beJumped < leastCount)
+                {
+                    leastCount = node->hitCounts_4beJumped;
+                    leastNode = node;
+                }
+            }
+            if (enabled_output_debugInfo)
+            {
+                if (isFull && !result && leastNode != nullptr) {evictedNodes_counts = 1; }
+                std::cout << "[Tree 256] cache eviction..." << std::endl;
+                std::cout << "<Penalty Value of current eviction> " << penalty << std::endl;
+                std::cout << "<Sweep mode> " << (sweep ? "enabled" : "disabled") << std::endl;
+                std::cout << "<Hit DownGrade mode> " << (hit_downGrade ? "enabled" : "disabled") << std::endl;
+                std::cout << "<HVcache is full, evict the least node> " << (isFull ? "yes" : "no") << std::endl;
+                std::cout << "<Counts of Evicted nodes> " << evictedNodes_counts << std::endl;
+                _print_general_debugInfo();
+            }
+
+            if (isFull && !result && leastNode != nullptr)
+            {
+                bool resBT = _remove_self_from_cache(leastNode);
+                if (!resBT) {return false; }
+                leastNode->hitCounts_4beJumped = (leastNode->hitCounts_4beJumped <= penalty) ? 0 : leastNode->hitCounts_4beJumped - penalty;
+                result = true;
+            }
+            return result;
+        }
+
+        /*
             input-- a pointer pointed to a node
             output-- true if success, false if not
             do what-- create a children-node-pointer array with nullptr-filled and mount it to the node
@@ -252,6 +476,18 @@ namespace CKtree
 
                 nodeLP = nodeTP;
             }
+
+            if (enabled_output_debugInfo)
+            {
+                std::cout << "[Tree 256] mount node..." << std::endl;
+                std::cout << "<Path> --=[";
+                for (size_t index =0; index < length; ++index)
+                {
+                    printf("%02x ", nodePathP[index]);
+                }
+                std::cout << "]" << std::endl;
+                _print_general_debugInfo();
+            }
             return nodeLP;
         }
 
@@ -289,21 +525,6 @@ namespace CKtree
         }
 
         /*
-            input-- path of node, length of nodePath
-            output-- true if a new target was inserted into the cache, false otherwise
-            do what-- resolve the node by path, then try to put its linked node into the cache
-            tips-- nodePath -> nodeP -> externalRelatedLink_node as targetNode;
-                -- the target is cached only when targetNode->hitCounts_4beJumped is above the threshold;
-                -- if the targetNode is already in the cache, return false;
-                -- caller must hold the private lock;
-        */
-        bool _put2cache(uint8_t* nodePathP, size_t length)
-        {
-            treeNode **nodeP = _find_node(nodePathP, length);
-            return _put2cache(nodeP);
-        }
-
-        /*
             input-- the pointer pointed to a node; optional targetNodeP resolved from its external link
             output-- true if a new target was inserted into the cache, false otherwise
             do what-- try to put the node linked by the specified node into the cache
@@ -316,7 +537,6 @@ namespace CKtree
         bool _put2cache(treeNode** nodeP, treeNode** targetNodeP = nullptr)
         {
             if (nodeP == nullptr || *nodeP == nullptr) {return false; }
-            //std::unique_lock<std::mutex> lock(privateMutex);
             if ((*nodeP)->externalRelatedLink_nodePathP == nullptr
                  || (*nodeP)->length_externaRelatedlLink_nodePath == 0) {return false; }
 
@@ -353,6 +573,21 @@ namespace CKtree
         }
 
         /*
+            input-- path of node, length of nodePath
+            output-- true if a new target was inserted into the cache, false otherwise
+            do what-- resolve the node by path, then try to put its linked node into the cache
+            tips-- nodePath -> nodeP -> externalRelatedLink_node as targetNode;
+                -- the target is cached only when targetNode->hitCounts_4beJumped is above the threshold;
+                -- if the targetNode is already in the cache, return false;
+                -- caller must hold the private lock;
+        */
+        bool _put2cache(uint8_t* nodePathP, size_t length)
+        {
+            treeNode **nodeP = _find_node(nodePathP, length);
+            return _put2cache(nodeP);
+        }
+
+        /*
             input-- the index of the cache slot
             output-- a pointer points to the node
             do what-- return the pointer of the node if it exists in cache, or nullptr
@@ -373,6 +608,9 @@ namespace CKtree
         size_t _find_from_cache(treeNode** nodeP)
         {
             if (nodeP == nullptr || *nodeP == nullptr) {return 0; }
+            treeNode *node = *nodeP;
+            if (node->self_in_cache && node->self_cacheIndex > 0)
+            {return _find_from_cache(node->self_cacheIndex) != nullptr ? node->self_cacheIndex : 0; }
             for (size_t index =1; index <= size0f_HVcache; ++index)
             {
                 if (HVcache_aliveState[index] && HVcache_nodeP[index] == *nodeP) {return index; }
@@ -441,6 +679,7 @@ namespace CKtree
             if (node->length_externaRelatedlLink_nodePath == 0)
             {
                 if (rootNodeP->hitCounts_4beJumped != UINT32_MAX) {++rootNodeP->hitCounts_4beJumped; }
+                if (linkJump_timesCount != UINT64_MAX) {++linkJump_timesCount; }
                 return rootNodeP;
             }
 
@@ -465,6 +704,13 @@ namespace CKtree
                 {
                     treeNode *cacheNode = *resNodeP;
                     if (cacheNode->hitCounts_4beJumped != UINT32_MAX) {++cacheNode->hitCounts_4beJumped; }
+                    if (cacheHit_timesCount != UINT64_MAX) {++cacheHit_timesCount; }
+                    if (linkJump_timesCount != UINT64_MAX) {++linkJump_timesCount; }
+                    if (enabled_output_debugInfo)
+                    {
+                        std::cout << "[Tree 256] get the link node from HVcache..." << std::endl;
+                        _print_general_debugInfo();
+                    }
                     return cacheNode;
                 }
                 // Slot was cleared, evicted or reused; the path is the source of truth.
@@ -477,84 +723,106 @@ namespace CKtree
             treeNode *targetNode = *resNodeP;
             if (targetNode->hitCounts_4beJumped != UINT32_MAX) {++targetNode->hitCounts_4beJumped; }
             if (targetNode->hitCounts_4beJumped > minCounts_move2cache) {_put2cache(nodeP, resNodeP); }
+            if (linkJump_timesCount != UINT64_MAX) {++linkJump_timesCount; }
+
+            if (enabled_output_debugInfo)
+            {
+                std::cout << "[Tree 256] get the link node..." << std::endl;
+                _print_general_debugInfo();
+            }
             return targetNode;
         }
 
         /*
-            input-- bools tha determines whether to perform the sweep operation and the downrade operation, uint8 tha as a penalty for be evicted
-            output-- true if there're some nodes was evicted, or false
-            do what-- traverse the cache and decide whether to evict some nodes
-            tips-- the hit counts of nodes more than the minCount will not be evicted;
-                -- if the hit_downrade mode on, the hit counts of nodes will sub 1 before comparing with the minCount;
-                -- if the slots of cache is full and no nodes was evicted in first traversal, will evict the node with the least hit counts;
-                -- if a node was evicted, the hit counts of it will sub the penalty value;
-                -- if the alive state of a slot is false, the pointer of this slot will be set to nullptr;
-                -- if the pointer of a slot is nullptr, the alive state of this slot will be set to false;
-                -- caller must hold the private lock;
+            input-- the running time of the thread, bool tha need or not to evict cache
+            output-- integer value
+            do what-- run a cycle of the thread, do cache eviction in need
+            tips-- caller must hold the private lock;
         */
-        bool _cache_eviction(bool sweep=false, bool hit_downrade=false, uint8_t penalty=8u)
+        int _thread_run_aCycle(size_t running_times=0, bool need_eviction=false)
         {
-            bool result = false, isFull = true;
-            treeNode *leastNode = nullptr;
-            uint32_t leastCount = UINT32_MAX;
-            for (size_t index =1; index <= size0f_HVcache; ++index)
+            // auto cache eviction
+            if (need_eviction) {_cache_eviction(true, true); return 0; }
+            bool sweep = false, hit_downGrade = false;
+            uint8_t penalty_value = 4u;
+            if (running_times % 5 == 0) {sweep = true; }
+            else if (running_times % 7 == 0) {sweep = true; penalty_value = 8u; }
+            else if (running_times % 3 == 0) {hit_downGrade = true; }
+            else {return 0; }
+
+            _cache_eviction(sweep, hit_downGrade, penalty_value);
+
+            return 0;
+        }
+
+        /*
+            input-- none
+            output-- none
+            do what-- manage the cache eviction
+            tips-- hold private lock;
+        */
+        void _thread_loop() noexcept
+        {
+            try
             {
-                if (!HVcache_aliveState[index])
-                {
-                    HVcache_nodeP[index] = nullptr;
-                    isFull = false;
-                    continue;
-                }
-                if (HVcache_nodeP[index] == nullptr)
-                {
-                    HVcache_aliveState[index] = false;
-                    isFull = false;
-                    continue;
-                }
+                std::unique_lock<std::mutex> lock(privateMutex);
+                uint16_t wait_time_unitSec = 16;
+                size_t cache_usedSlots_checkPoint = cache_usedSlots;
+                //size_t last_cache_usedSlots_delta = 0;
+                size_t running_times = 0;
+                using Clock = std::chrono::steady_clock;
+                time_point last_time = Clock::now();
 
-                // the node is valid
-                treeNode *node = HVcache_nodeP[index];
-                if (hit_downrade) {node->hitCounts_4beJumped = node->hitCounts_4beJumped == 0 ? 0 : node->hitCounts_4beJumped - 1; }
-                if (node->hitCounts_4beJumped <= minCounts_move2cache && sweep)
+                for (;;)
                 {
-                    bool resBT = _remove_self_from_cache(node);
-                    if (!resBT) {continue; }
-                    node->hitCounts_4beJumped = (node->hitCounts_4beJumped <= penalty) ? 0 : node->hitCounts_4beJumped - penalty;
-                    result = true;
-                    continue;
-                }
+                    backThread_CV.wait_for(lock, std::chrono::seconds(wait_time_unitSec), [this]()
+                    {
+                        return backThread_evictionRequested || backThread_stopRepuested;
+                    });
 
-                // the node had not be evicted
-                if (leastNode == nullptr)
-                {
-                    leastCount = node->hitCounts_4beJumped;
-                    leastNode = node;
-                }
-                else if (node->hitCounts_4beJumped < leastCount)
-                {
-                    leastCount = node->hitCounts_4beJumped;
-                    leastNode = node;
+                    size_t usedSlots_delta = cache_usedSlots > cache_usedSlots_checkPoint ?
+                            cache_usedSlots - cache_usedSlots_checkPoint : 0;
+                    time_point now = Clock::now();
+                    float64_t waitet_time_unitSec = std::chrono::duration_cast<std::chrono::duration<float64_t>>(now - last_time).count();
+                    last_time = now;
+                    float64_t usedSlots_speed = waitet_time_unitSec > 0.0 ? usedSlots_delta / waitet_time_unitSec : 0;
+                    float64_t cache_used_rate = (float64_t)cache_usedSlots / size0f_HVcache;
+                    bool need_eviction = backThread_evictionRequested || cache_used_rate > 0.86;
+
+                    if (cache_used_rate > 0.75 || usedSlots_speed > 8) {wait_time_unitSec = 8; }
+                    else if (cache_used_rate > 0.5 || usedSlots_speed > 3) {wait_time_unitSec = 16; }
+                    else if (cache_used_rate > 0.3 || usedSlots_speed > 1.5) {wait_time_unitSec = 32; }
+                    else {wait_time_unitSec = 128; }
+
+                    if (backThread_stopRepuested) {break; }
+                    backThread_evictionRequested = false;
+
+                    _thread_run_aCycle(running_times, need_eviction);
+                    ++running_times;
+                    cache_usedSlots_checkPoint = cache_usedSlots;
+                    //last_cache_usedSlots_delta = usedSlots_delta;
                 }
             }
-            if (isFull && !result && leastNode != nullptr)
+            catch (...)
             {
-                bool resBT = _remove_self_from_cache(leastNode);
-                if (!resBT) {return false; }
-                leastNode->hitCounts_4beJumped = (leastNode->hitCounts_4beJumped <= penalty) ? 0 : leastNode->hitCounts_4beJumped - penalty;
-                result = true;
+                if (enabled_output_debugInfo) {printf("[Tree 256 0x%zx] back thread exited with exception...\n", treeID); }
+                std::unique_lock<std::mutex> lock(privateMutex);
+                backThread_failed = true;
             }
-            return result;
         }
 
     public:
         //std::mutex publicMutex;
 
-        Tree256(size_t HVcache_size=HVcache_minSize)
+        Tree256(size_t HVcache_size=HVcache_minSize, bool Auto_Cache_Eviction=false, bool use_HVcacheStack_2speedUP=false, bool print_debugInfo=false)
          : rootNodeP(nullptr),
          size0f_HVcache(std::max(HVcache_minSize, HVcache_size)),
          HVcache_nodeP(nullptr),
          HVcache_aliveState(nullptr),
-         HVcache_generation(nullptr)
+         HVcache_generation(nullptr),
+         auto_cache_eviction(Auto_Cache_Eviction),
+         speedUp_with_HVcacheStack(use_HVcacheStack_2speedUP),
+         enabled_output_debugInfo(print_debugInfo)
         {
             // Build everything under unique_ptr first: if one allocation throws,
             // the already-allocated blocks are released even though ~Tree256 is not called.
@@ -563,10 +831,46 @@ namespace CKtree
             std::unique_ptr<bool[]> aliveState(new bool[size0f_HVcache +1]());
             std::unique_ptr<uint32_t[]> generation(new uint32_t[size0f_HVcache +1]());
 
-            rootNodeP = root.release();
-            HVcache_nodeP = nodeCache.release();
-            HVcache_aliveState = aliveState.release();
-            HVcache_generation = generation.release();
+            treeID = _tree_IDG.fetch_add(1, std::memory_order_relaxed);
+            rootNodeP = root.get();
+            HVcache_nodeP = nodeCache.get();
+            HVcache_aliveState = aliveState.get();
+            HVcache_generation = generation.get();
+
+            // init the stack save the indexes of free cache slots
+            if (speedUp_with_HVcacheStack) for (size_t index = size0f_HVcache; index >= 1; --index)
+            {
+                if (aliveState[index] == false && nodeCache[index] == nullptr) {HVcache_freeSlots_stack.push(index); }
+            }
+
+            if (auto_cache_eviction)
+            {
+                try {back_thread = std::thread(&Tree256::_thread_loop, this); }
+                catch (...)
+                {
+                    rootNodeP = nullptr;
+                    HVcache_nodeP = nullptr;
+                    HVcache_aliveState = nullptr;
+                    HVcache_generation = nullptr;
+                    throw;
+                }
+            }
+
+            root.release();
+            nodeCache.release();
+            aliveState.release();
+            generation.release();
+
+            if (enabled_output_debugInfo)
+            {
+                printf("[Tree 256] tree 0x%016zx init completed...\n", treeID);
+                printf("<HVcache size> %zu\n", size0f_HVcache);
+                printf("<Auto cache eviction> %s\n", auto_cache_eviction ? "enabled" : "disabled");
+                printf("<Speed up with HVcache stack> %s\n", speedUp_with_HVcacheStack ? "enabled" : "disabled");
+                printf("<Print debug info> %s\n", enabled_output_debugInfo ? "enabled" : "disabled");
+                printf("\n");
+            }
+
         }
 
         Tree256(const Tree256 &) = delete;
@@ -597,7 +901,7 @@ namespace CKtree
                 -- a later put_data on the same path overwrites the old pointer without freeing it;
                 -- hold private lock;
         */
-        bool put_data(uint8_t* nodePathP, size_t length, void* dataGP)
+        bool put_data(uint8_t* nodePathP, size_t length, Type* dataGP)
         {
             if (dataGP == nullptr)  {return false; }
             std::unique_lock<std::mutex> lock(privateMutex);
@@ -617,7 +921,7 @@ namespace CKtree
             tips-- if the length == 0, return the data of the root node;
                 -- hold private lock;
         */
-        void* get_data(uint8_t* nodePathP, size_t length)
+        Type* get_data(uint8_t* nodePathP, size_t length)
         {
             if (nodePathP == nullptr && length != 0) {return nullptr; }
             std::unique_lock<std::mutex> lock(privateMutex);
@@ -681,6 +985,30 @@ namespace CKtree
         }
 
         /*
+            input-- path of node, length of nodePath, times to jump
+            output-- the pointer of the data
+            do what-- jump times by the links, and get the data from the last node if it exists
+            tips-- if the jump times from input is 0, return the data of the node from input if it exists;
+                -- hold private lock;
+        */
+        Type* get_linkData(uint8_t* nodePathP, size_t length, size_t jump_times=1)
+        {
+            std::unique_lock<std::mutex> lock(privateMutex);
+            treeNode **firstNodeP = _find_node(nodePathP, length);
+            if (firstNodeP == nullptr) {return nullptr; }
+            treeNode *targetNodeP = *firstNodeP;
+            if (targetNodeP == nullptr) {return nullptr; }
+            if (jump_times == 0) {return targetNodeP->dataP; }
+            for (size_t index =0; index < jump_times; ++index)
+            {
+                targetNodeP = _get_linkNode(&targetNodeP);
+                if (targetNodeP == nullptr) {return nullptr; }
+            }
+            ++visited_timesCount;
+            return targetNodeP->dataP;
+        }
+
+        /*
             input-- path of node, length of nodePath
             output-- true if success, false if args invalid or free failed
             do what-- free the node tree
@@ -698,17 +1026,74 @@ namespace CKtree
         }
 
         /*
+            input-- bools tha determines whether to perform the sweep operation and the downrade operation, uint8 tha as a penalty for be evicted
+            output-- true if there're some nodes was evicted, or false
+            do what-- traverse the cache and decide whether to evict some nodes
+            tips-- the hit counts of nodes more than the minCount will not be evicted;
+                -- if the auto cache eviction is on, cant cache eviction manually;
+                -- if the hit_downGrade mode on, the hit counts of nodes will sub 20% before comparing with the minCount;
+                -- if the slots of cache is full and no nodes was evicted in first traversal, will evict the node with the least hit counts;
+                -- if a node was evicted, the hit counts of it will sub the penalty value;
+                -- if the alive state of a slot is false, the pointer of this slot will be set to nullptr;
+                -- if the pointer of a slot is nullptr, the alive state of this slot will be set to false;
+                -- hold private lock;
+        */
+        bool cache_eviction(bool sweep=false, bool hit_downGrade=false, uint8_t penalty_value=8u)
+        {
+            if (auto_cache_eviction) {return false; }
+            std::unique_lock<std::mutex> lock(privateMutex);
+            return _cache_eviction(sweep, hit_downGrade, penalty_value);
+        }
+
+        /*
+            input-- none
+            output-- the hit rate of cache
+            do what-- return the hit rate of cache
+            tips-- if the link jump times is 0, return 0.0;
+                -- hold private lock;
+        */
+        float64_t get_cacheHit_rate()
+        {
+            std::unique_lock<std::mutex> lock(privateMutex);
+            if (linkJump_timesCount == 0) {return 0.0; }
+            return (float64_t)cacheHit_timesCount / linkJump_timesCount;
+        }
+
+        /*
+            input-- none
+            output-- the alive state of back thread
+            do what-- return the alive state of the back thread
+            tips-- hold private lock;
+        */
+        bool get_backThread_alive()
+        {
+            std::unique_lock<std::mutex> lock(privateMutex);
+            return auto_cache_eviction ? !backThread_failed : false;
+        }
+
+        /*
             tips-- hold private lock;
                 -- if the layer is too deep, it's recommended to manually release it in segments starting from the end;
         */
         ~Tree256()
         {
+            {
+                std::unique_lock<std::mutex> lock(privateMutex);
+                backThread_stopRepuested = true;
+            }
+            backThread_CV.notify_all();
+            if (back_thread.joinable()) {back_thread.join(); }
+
             std::unique_lock<std::mutex> lock(privateMutex);
             _free_nodeTree(&rootNodeP);
             //delete rootNodeP;
             delete[] HVcache_nodeP;
             delete[] HVcache_aliveState;
             delete[] HVcache_generation;
+            if (enabled_output_debugInfo)
+            {
+                printf("[/Tree 256 0x%zx] Destroyed...\n", treeID);
+            }
         }
 
     };

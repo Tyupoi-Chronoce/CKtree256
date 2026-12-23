@@ -1,154 +1,124 @@
 # CKtree256
 
-An experimental **256-way byte-radix tree**. The long-term goal is a persistent, cross-process, dangling-pointer-free way to reference nodes inside and across branches: use **logical byte paths** instead of raw pointers, and a **hot-path cache** to flatten cross-branch jumps to O(1).
+English · [简体中文](README.zh-CN.md)
 
-**Languages:** English · [简体中文](README.zh-CN.md)
-
----
+An experimental 256-way byte-radix tree with path-addressed cross-branch links and an in-tree hot-path cache. It is a C++20 prototype with a small C ABI facade, not a production-ready index.
 
 ## Overview
 
-The long-term design is described in `introduction.md` (kept local, not published; see `.gitignore`). This repository currently contains:
+The long-term design is called **PathLink-Graph (PLG)**: each tree edge consumes one byte of a path, so a key is an explicit byte sequence (0x00 is an ordinary byte) and the tree depth equals its length. Nodes can store a non-owning data pointer, a lazily allocated 256-entry child array, and a link target represented by a copied byte path. A link can be followed directly (`get_linkNode`) or as a jump chain ending in data (`get_linkData`). Frequently hit targets are promoted into a bounded pointer cache; repeated path resolution can then take a cached, generation-checked shortcut.
 
-- `classBasic.cpp`: the single-file development implementation; the smoke test includes it directly;
-- `smoke.cpp`: the DSH-managed public-API smoke test;
-- `testMain.cpp`: the owner's scratch entry point, intentionally left as a minimal compilable stub;
-- `_4lib_work/CKtree256.hpp` + `.cpp`: the current **library-format split**, generated from `classBasic.cpp` (2026-11-16);
-- `lib/libCKtree256.a` + `lib/CKtree256.hpp`: the prebuilt MinGW-w64 static library and matching header;
-- `docs/C_API_design.md`: a design draft for a future C ABI (not implemented);
-- `docs/threading_design_notes.md`: cautions for the planned background cache-eviction thread.
-
-> **Status: pre-alpha, structural prototype.**
-> The tree can create child-pointer arrays, read/write/clear `dataP` along byte paths, link one existing node to another by logical path, resolve those links by source path with `get_linkNode(path, len)`, and recursively free a subtree. HVcache has target-side jump-count threshold/free-slot admission, per-slot generation checks, and a private `_cache_eviction` sweep/penalty/least-count fallback; the eviction helper is not wired into admission or a worker yet, and there is no pinning.
-> **Not implemented yet:** cache-eviction wiring and background worker, pinning, a stable public node handle/identity, path validation after structural changes, persistence, a formal test framework, or a build system. `get_linkNode` now accepts a path and returns a `treeNode*`; that pointer is an internal node address, not a stable handle, and is only valid while the node is alive.
-> The API will change significantly. **Do not use this in production.**
+**Status:** pre-alpha. The API and ABI are still changing; do not use it in production. The latest changes are listed in [version.md](version.md). This README describes the source tree as of 2026-12-23.
 
 ## Repository layout
 
-| File / directory | Description |
+| Path | What it is |
 |---|---|
-| `classBasic.cpp` | Single-file development implementation (header-style .cpp, no `main`, no include guard); `smoke.cpp` includes it directly |
-| `smoke.cpp` | DSH-managed smoke test for the current public API (includes `classBasic.cpp`, does not link the library) |
-| `testMain.cpp` | Owner-maintained experimental entry point; DSH no longer edits it |
-| `_4lib_work/CKtree256.hpp` | Public header of the library-format split (current API) |
-| `_4lib_work/CKtree256.cpp` | Out-of-class implementation of the library split (current API) |
-| `lib/libCKtree256.a` | Static library built from the current split (C++ ABI; GCC 14.2.0 / MinGW-w64) |
-| `lib/CKtree256.hpp` | Public header shipped with the static library (copy of `_4lib_work/CKtree256.hpp`) |
-| `docs/C_API_design.md` | C ABI design draft; not implemented |
-| `docs/threading_design_notes.md` | Lifecycle, locking and lifetime cautions for the planned cache-eviction thread |
-| `introduction.md` | Original design discussion, kept locally and not committed |
-| `README.zh-CN.md` | Chinese version of this README |
-| `LICENSE` | MIT license |
+| [classBasic.cpp](classBasic.cpp) | The C++ implementation (`CKtree::Tree256`, `CKtree::treeNode`). This is the source of truth for the tree. |
+| [libs/_stack.h.cpp](libs/_stack.h.cpp) | Small pointer-stack implementation with a node pool, included by `classBasic.cpp` and used for the optional cache free-slot index stack. |
+| [lib_extC.cpp](lib_extC.cpp) | C ABI facade: handle registry, lifecycle functions and `result_*` wrappers around `Tree256`. It includes `classBasic.cpp`. |
+| [_4lib_work/CKtree256_extC.h](_4lib_work/CKtree256_extC.h) | Explicit-argument (C-first) public header; C11 and C++17+, no defaults or macros. |
+| [_4lib_work/CKtree256_extC.hpp](_4lib_work/CKtree256_extC.hpp) | ABI-compatible convenience header with C++ default arguments and initialization macros. Do not include both headers in one translation unit. |
+| [_4lib_work/CKtree256_extC.cpp](_4lib_work/CKtree256_extC.cpp) | Self-contained generated snapshot of `classBasic.cpp` + `libs/_stack.h.cpp` + `lib_extC.cpp` used to build the static library. |
+| [lib/CKtree256_extC.h](lib/CKtree256_extC.h), [lib/CKtree256_extC.hpp](lib/CKtree256_extC.hpp), [lib/libCKtree256_extC.a](lib/libCKtree256_extC.a) | Published copies of the current headers and the prebuilt static archive (MinGW-w64 x86-64, GCC 14.2.0). |
+| [docs/C_API_design.md](docs/C_API_design.md) | Reference for the implemented extC API and its lifetime rules. |
+| [docs/threading_design_notes.md](docs/threading_design_notes.md) | Implemented lock, worker, cache-admission and eviction behaviour, with limits. |
+| [smoke.cpp](smoke.cpp), [testMain.cpp](testMain.cpp) | Standalone demos that include `classBasic.cpp`: a compact success-path smoke test and a verbose debug/statistics demo. They are not an exhaustive test suite. |
+| [version.md](version.md), [AGENTS.md](AGENTS.md) | Change notes and project working rules. |
 
-> Maintenance relationship: `classBasic.cpp` is the development source. `_4lib_work` is a mechanical split of that source with the same public API, and `lib` is built from `_4lib_work`. After changing `classBasic.cpp`, regenerate the split and rebuild the library with the commands below; `smoke.cpp` includes the source directly and does not link the library. Both the source and the split build warning-free with GCC 14.2.0 / MinGW-w64; the split and `lib/` were refreshed on 2026-11-16.
+The `test/*.md` reports are historical snapshot records from 2026-12-21 and are ignored by git. They are not results for the current source. The old `_4lib_work/CKtree256.cpp` + `_4lib_work/CKtree256.hpp` and `lib/libCKtree256.a` are a November 2026 legacy C++ split without the current extC/cache-worker API. Do not link them as the current library.
 
 ## What works today
 
-- `createChildren(path, len)` — allocate a 256-slot child-pointer array for an existing node (idempotent; safely returns false when the path is missing)
-- `put_data(path, len, dataP)` — ensure the node exists along the path and write `dataP`; writing the same path again only overwrites the pointer and does not free the old data; `dataP` must be non-null and the tree does not own it
-- `get_data(path, len)` — read `dataP` by path; returns `nullptr` when the path is missing or the node has no data; `length == 0` reads the root
-- `erase_data(path, len)` — clear `dataP` on an existing node without deleting the node; returns false when the path is missing
-- `link_node(dstPath, dstLen, targetPath, targetLen)` — link an existing destination node to an existing target node by logical path; repeated calls replace the old path; both endpoints must already exist. The target path is copied with a throwing `new`, so allocation failure propagates as `std::bad_alloc`; like `createChildren` / `put_data`, this public `bool` API can throw.
-- `get_linkNode(path, len)` — resolve the link stored on the node at `path`; `length == 0` addresses the root as the source node. On a miss it walks the stored target path, and once the **target's** `hitCounts_4beJumped` passes the threshold (`minCounts_move2cache = 0x0f`) it admits that target to HVcache. Every successful resolution increments the target's counter (saturating at `UINT32_MAX`), not the source's. On a cache hit it validates the slot index, generation and target flags, then returns the cached target's `treeNode*` (not a pointer into the slot table). A stale slot is discarded and the path is used again. Missing source, missing target or no link -> `nullptr`. The returned pointer is only valid while the target node is alive.
-- `free_nodeTree(path, len)` — recursively release a subtree, each node's copied external path and its own cache slot; it does **not** free `dataP` and refuses to release the root; missing paths return false
-- Internal helpers such as `_mount_node`, `_find_node`, `_create_childrenArray`, `_free_nodeTree`, `_can_putInto_cache`, `_put2cache`, `_get_linkNode`, `_cache_eviction`, `_remove_self_from_cache` and `_forget_link_cache` — the caller must hold the lock; the path-based `_put2cache(path, len)` only resolves the source node and delegates to `_put2cache(treeNode**, ...)`; `_cache_eviction` currently has no caller
-- `HVcache_nodeP` / `HVcache_aliveState` / `HVcache_generation` — a non-owning pointer table with `size + 1` slots; slot 0 is a sentinel. `_can_putInto_cache` linearly scans for an already-cached target first, then takes the first free slot, and reports whether the entry is new. `_cache_eviction` can sweep cold slots, apply an eviction penalty, or evict the least-count node when the table is full, but nothing calls it yet.
-- `privateMutex` — protects the tree and cache; public entry points take it once per call, private helpers require the caller to hold it
+- **Explicit byte paths.** Every key is `(uint8_t* bytes, size_t length)`. `NULL` with length 0 is the root. `NULL` with a positive length is invalid. Embedded NUL bytes and non-ASCII bytes are allowed.
+- **Tree and values.** `createChildren`, `put_data`, `get_data`, `erase_data`, and `free_nodeTree`. `put_data` creates missing intermediate nodes and stores a non-owning `Type*` (`void*`); it rejects a null data pointer. A later `put_data` overwrites the old pointer without freeing it. `erase_data` clears only the stored pointer; it does not prune nodes or links. `get_data` returns `nullptr` both for a missing node and for a node with no data.
+- **Path links.** `link_node(sourceKey, targetKey)` requires both nodes to exist, copies the target path, and lets a later call replace the source link. `get_linkNode` returns the linked target as a borrowed `treeNode*`. `get_linkData(key, jump_times = 1)` follows that many links and returns the last node's data (`0` reads the starting node directly). Missing links or missing data produce `nullptr`. Links are not pinned; removing the target leaves the link unresolved.
+- **Subtree cleanup.** `free_nodeTree` removes a non-root subtree, including descendants, copied external paths and their cache state. It never frees the data pointers, and it rejects the root. The walk is recursive; deep trees can exhaust the call stack.
+- **Hot-path cache.** Each `Tree256` has a pointer table of effective size `max(HVcache_size, HVcache_minSize)`, with `HVcache_minSize == 255`. A link-target hit count above `minCounts_move2cache` (15) makes a target eligible for admission. Cache hits verify the source record, slot generation and target state, then return the cached target; stale records fall back to path resolution and are cleared. This is an experimental hit-count cache, not LRU.
+- **Cache control.** `cache_eviction(sweep = false, hit_downGrade = false, penalty_value = 8u)` can lower every hit count by 20% (`count *= 0.8`), evict entries at or below 15 in a sweep, and otherwise evict the least-hit entry when the table is full. Evicted entries lose `penalty_value` hits. Manual eviction is refused while automatic eviction is enabled.
+- **Optional background eviction.** Constructing a tree with `auto_cache_eviction = true` starts one worker. It wakes on admission failure or a timer, treats occupancy above 86% as pressure, and runs sweep/downgrade/least-hit cycles under the tree mutex. Details and the adaptive 8/16/32/128-second wait are in [docs/threading_design_notes.md](docs/threading_design_notes.md).
+- **Statistics.** `get_cacheHit_rate()` is cumulative cache hits divided by link jumps (0 for no jumps yet; a ratio, not a percentage). `get_backThread_alive()` is a status flag: true only when automatic eviction was enabled and the worker has not recorded a failure, not an OS liveness probe.
+- **C ABI facade.** `init`, `new_tree`, `destroy_tree`, `live_tree_count`, `get_capacity`, and the `result_*` operation wrappers. Handles carry a slot index and generation, so a destroyed handle is rejected even after its slot is reused. See the header comments and [docs/C_API_design.md](docs/C_API_design.md).
 
-## Library-format split
+## Building and running
 
-The repository contains a library-format split of the current source:
+All examples assume w64devkit GCC 14.2.0 and a shell in the repository root. Current source builds with zero warnings under:
 
-```text
-_4lib_work/CKtree256.hpp      # public header, class declaration only
-_4lib_work/CKtree256.cpp      # out-of-class implementation
-lib/CKtree256.hpp             # header shipped with the library
-lib/libCKtree256.a            # static library built from the split
+```powershell
+g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror smoke.cpp -o smoke.exe
+.\smoke.exe
+g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror testMain.cpp -o testMain.exe
+.\testMain.exe
 ```
 
-Rebuild after changing `classBasic.cpp`:
+On 2026-12-23 both builds exit 0 with no diagnostics; smoke prints its two `OK` lines and exits 0. `testMain` is a debug run: it enables diagnostic output and prints counters while it executes.
 
-```bash
-g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -c _4lib_work/CKtree256.cpp -o CKtree256.o
-ar rcs lib/libCKtree256.a CKtree256.o
-cp _4lib_work/CKtree256.hpp lib/CKtree256.hpp
+### Using the extC static library
+
+```powershell
+# C++ caller: either header, link the archive
+g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror app.cpp -Ilib lib/libCKtree256_extC.a -o app.exe
+# C caller: include CKtree256_extC.h, compile as C, link with the C++ driver
+gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -Ilib -c app.c -o app.obj
+g++ app.obj lib/libCKtree256_extC.a -o app.exe
 ```
 
-Link a consumer:
+`CKtree256_extC.h` is explicit-argument style: write `init(65535)`, `new_tree(255, false, true, false)`, `get_linkData(handle, key, 1)` and `cache_eviction(handle, false, false, 8u)` exactly. The `.hpp` provides C++ default arguments and zero-initialization macros, and includes `<math.h>` for its NaN default. `get_linkNode` is temporarily C++-only. All other extC functions have C linkage. Both headers are usable from C11 and C++17 or later; the C++ defaults are a convenience only.
 
-```bash
-g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Ilib app.cpp lib/libCKtree256.a -o app
+To rebuild the published archive from the generated snapshot:
+
+```powershell
+g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -c _4lib_work/CKtree256_extC.cpp -o CKtree256_extC.o
+ar rcs lib/libCKtree256_extC.a CKtree256_extC.o
 ```
 
-The split was regenerated from the current `classBasic.cpp` on 2026-11-16 and exposes the current class API (`createChildren`, `put_data`, `get_data`, `erase_data`, `link_node(path, path)`, `get_linkNode(path, len)`, `free_nodeTree`, destructor). A throwaway consumer compiled with the command above printed `consumer OK sizeof(Tree256)=64 link/get_linkNode OK`; it exercised root/key `put_data`, `link_node`, path-based `get_linkNode` with 20 repeated jumps and a root relink, and `free_nodeTree`. `smoke.cpp` covers `get_data`, `erase_data` and `createChildren` as well.
+The archive is a snapshot. After changing `classBasic.cpp`, `libs/_stack.h.cpp` or `lib_extC.cpp`, regenerate `_4lib_work/CKtree256_extC.cpp` and both headers before publishing new copies into `lib/`. The `.hpp` top comment records the source hashes of the current snapshot. Do not mix headers or archives from different snapshots.
 
-Only a C++ class interface is provided; there is no C-style / `extern "C"` header yet. `Tree256` depends on `std::mutex`, and `get_linkNode` returns a raw `treeNode*` that is not a stable handle. A future C ABI would need a separate opaque-handle wrapper layer and a lifetime rule for returned nodes; see `docs/C_API_design.md`.
+### C ABI in one paragraph
 
-## Build and run
+`init(max_tree_size)` fixes the process-wide tree registry capacity (1..UINT32_MAX-1); after success it returns true without resizing, and a failed attempt can be retried. `new_tree` auto-initializes with 65535 entries if needed and returns a zero handle on failure. `destroy_tree` returns true only for a live matching handle and leaves data pointers untouched. Operation wrappers return `result_bool`, `result_data`, `result_node` or `result_double`: `progress` is 0 for a bad handle shape, 1 for a stale/bad slot or uninitialized registry, and 2 once the `Tree256` method was reached; `success` only says that method returned normally. Always check `success` and then `value` (`value == false` or `NULL` is a normal result). The registry mutex serializes every handle-based call across all trees.
 
-Single-file smoke test (includes `classBasic.cpp` directly):
+## Cache and threading contracts
 
-```bash
-g++ -std=c++20 -Wall -Wextra -Wpedantic smoke.cpp -o smoke
-./smoke
-```
+- `privateMutex` protects the root, tree structure, link records and the HVcache table. Public `Tree256` methods lock it once per call; private helpers assume the caller holds it. `Tree256` is non-copyable. Constructing with `auto_cache_eviction = true` starts the worker only after its state is initialized; construction failure rethrows after clearing unowned pointers.
+- The worker waits on `backThread_CV` with an initial 16-second timeout. After each wake it computes occupancy and admission speed, wakes early on an eviction request, and runs a cycle under `privateMutex`. Admission failure sets the request and notifies the worker. Shutdown sets the stop flag, notifies, joins the worker, then frees nodes and cache arrays. Do not call locking public methods from inside the worker; it is an implementation detail, not a callback API.
+- The cache is non-owning: a cached target must not be freed without removing its cache slot. `free_nodeTree`, destruction and the cache-validation path maintain that invariant in normal operation, but there is no public pin operation. A `get_linkNode` pointer remains borrowed after the internal lock is released: using it concurrently with `free_nodeTree`, destruction or another thread changing the tree is the caller's race to manage.
+- `cache_usedSlots` is maintained by admission/removal; repairing malformed or inconsistent cache slots does not adjust it. Do not rely on internal counters as a public invariant. `get_backThread_alive()` reports the worker failure flag, not whether the thread is schedulable or productive.
+- The C++ API uses throwing allocation (`new`). The extC operation wrappers catch C++ exceptions from the underlying call and return `success = false` (with `progress == 2` if the call was reached). `std::bad_alloc` may still propagate from direct C++ API calls; `get_linkNode` references are lifetime-sensitive. Fatal faults and stack overflow are not recoverable C++ exceptions.
 
-Expected output:
+## Known gaps and TODO
 
-```text
-[smoke] put_data / get_data / erase_data / createChildren / link_node / get_linkNode / free_nodeTree OK
-[smoke] target-side hitCounts_4beJumped admission, cache hit, relink and cached-target free OK
-```
-
-The current version builds with zero warnings under GCC 14.2.0 / MinGW-w64, and the smoke test exits with code 0. `testMain.cpp` is the owner's scratch file; its current stub also compiles, but it is not part of the smoke coverage.
-
-## TODO / known issues
-
-Ordered roughly by priority; contributions are welcome:
-
-1. **API not finalized**: the public API has `createChildren`, `put_data`, `get_data`, `erase_data`, `link_node`, `get_linkNode` and `free_nodeTree`. The link path is now usable end-to-end, but there is still no public stable node handle/identity: `get_linkNode` returns a raw `treeNode*` that is only valid while the target is alive. `free_nodeTree` frees structure and cache slots, but the data deleter and single-node-vs-subtree semantics still need to be finalized.
-2. **Key and data contract**: explicit lengths support embedded 0, but the external-path format still needs a length or terminator convention, and `dataP` ownership (currently: the tree never deletes it; the caller owns it) needs to be documented as a hard contract. `get_data` cannot currently distinguish "path missing" from "node exists but has no data".
-3. **Cache is not finished**: the target-side threshold and generation checks are wired into `get_linkNode`. A private `_cache_eviction` implements sweep, a penalty, and a least-count fallback, but no caller wires it into admission and there is no background worker or pinning (a cached node must not be deleted). `_can_putInto_cache` linearly scans the slot table and takes the first free slot; the path-based `_put2cache` overload only resolves the source and delegates to the pointer overload, so admission logic lives in one place. A cache hit returns the cached target's node pointer, not a stable handle.
-4. **Cross-branch references are only half done**: the link stores a copied logical path, but there is no path validation. After the structure changes, an old path can silently point to a different node; path hashing or a global revision is needed. A public node identity/handle is also missing, and the `treeNode*` returned by `get_linkNode` can dangle after `free_nodeTree`.
-5. **Child representation wastes memory**: a fixed 256 pointers per node = 2 KB, which is very wasteful for sparse trees. A planned fix is a bitmap + compact array, or ART-style Node4/16/48/256.
-6. **`tempNodeP_4easyFind` implicit state**: `_node_isExist` writes the result through a member variable and `_find_node` reads and clears it; a failure or early return can leave a stale value, and the duplicate traversal in `_find_node` is effectively unreachable. Return the slot pointer directly instead of going through a member variable.
-7. **Thread safety is unverified**: `privateMutex` is wired into `createChildren`, `put_data`, `get_data`, `erase_data`, `link_node`, `get_linkNode`, `free_nodeTree` and the destructor; private helpers require the caller to hold the lock. There is no concurrency test, and lock granularity is undecided. A background eviction thread is planned but not implemented; see `docs/threading_design_notes.md` for the lifecycle and lock-order constraints.
-8. **Persistence cannot "just dump" yet**: `childFP` is a raw pointer; before it goes cross-process or to disk it must become an arena + offsets, or be serialized as node IDs.
-9. **No formal tests or CI**: `smoke.cpp` covers the current public API including `link_node` / `get_linkNode`, repeated jumps, relink and cached-target free; `testMain.cpp` is the owner's scratch file. There is no unit-test framework, CMake, or GitHub Actions, and `_cache_eviction` has no direct test because it has no caller.
-10. **Recursive free depth = key length**: the author is aware of and accepts that very deep keys may overflow the stack; this can later be converted to an explicit stack.
-11. **Naming legacy**: `size0f_HVcache`, `length_externaRelatedlLink_nodePath`, `self_cacheIndex`, and similar spelling/style issues need to be unified.
-12. **Exception safety**: `_mount_node` / `_create_childrenArray` and `_link_node` all use throwing `new`, so a public `bool` call may throw `std::bad_alloc` (documented in the header); callers that need a no-throw contract must catch it. Other failure paths return `false`.
-13. **Library artifacts can drift**: `_4lib_work` is a manual split of `classBasic.cpp`, and `lib` is prebuilt for GCC 14.2.0 / MinGW-w64. Re-run the build commands after source changes, and rebuild on other ABIs instead of reusing this archive.
+1. **No persistence or stable node handles.** Paths are logical coordinates, but the in-memory representation still uses raw child pointers and a pointer-based cache. There is no serializer, arena/relocation layout or process-independent handle; `nodeHandle` is a reserved layout only.
+2. **No pinning protocol.** The hot cache assumes cached nodes stay allocated. Cache membership bookkeeping lives on tree nodes; there is no public API to pin a `get_linkNode` result. Freeing the target or its owning tree invalidates borrowed pointers.
+3. **Shared find scratch pointer.** `_find_node` still uses the per-instance `tempNodeP_4easyFind` field as implicit scratch state. It is protected by `privateMutex`, but reentrancy and exception auditing remain harder than with a local pointer.
+4. **Eviction is coarse and experimental.** A sweep can discard a large part of the working set, hit counts are simple integers, and the adaptive timer is not tuned. Benchmark results from the older 2026-12-21 snapshot do not establish current performance. The inconsistent `cache_usedSlots` accounting on malformed-slot repair is unresolved.
+5. **Memory cost.** Each node with children allocates a 256-pointer array (2 KiB on x86-64) even if it has one child. Long paths also create a node per byte prefix. No path compression, bitmap children, pool allocator or memory cap is implemented.
+6. **Recursion.** `free_nodeTree` and destruction recurse with tree depth; a very deep subtree can overflow the stack. Callers were advised to free deep trees in smaller pieces.
+7. **Exception and concurrency limits.** The C++ API is not a no-throw API. Locking is per call and per tree; the extC facade adds one registry-wide mutex. There is no TSAN run, ASan is unavailable on the development machine, and the historical stress reports cannot prove thread safety for the current source.
+8. **Registry limits.** The extC registry is process-global and one-shot: it cannot be resized/reset until process exit, slots are uint32_t-indexed, and a destroyed slot eventually exhausts its 64-bit generation counter. There is no new stable node handle from extC.
+9. **Stale legacy artifacts.** The old November C++ split in `_4lib_work/CKtree256.{hpp,cpp}` and `lib/CKtree256.hpp` + `lib/libCKtree256.a` was not rebuilt after the extC/cache work. Rebuild or retire it before release.
+10. **Tests and docs drift.** `smoke.cpp` and `testMain.cpp` are demos; there is no checked-in extC/C regression suite, and the ignored `test/` reports are point-in-time records. The header snapshot hashes and this document must be updated together with source changes.
+11. **Portability and naming.** `time_point` uses a libstdc++ implementation-specific `std::chrono::_V2::steady_clock::time_point` alias; the shipped archive targets MinGW-w64 x86-64 only. Internal names such as `backThread_stopRepuested` and field spelling leftovers are not cleaned up.
+12. **Linking path and logical identity.** A link stores a copied byte path without a revision or content hash. If a target is deleted and a new node later occupies the same path, the old link resolves to that new node. Unrelated edits are safe, but a path is not a strong identity token across reuse.
 
 ## Design notes
 
-- 256-way fanout = consume one byte per level; tree depth equals the key's byte length
-- A cross-branch reference stores the target's **byte path**, not a physical pointer, avoiding dangling pointers
-- Once a target's `hitCounts_4beJumped` passes a threshold, the target's physical pointer is placed in an in-tree cache slot to make the jump O(1)
-- The cache is **non-owning**: a node placed in the cache must not be deleted directly; `_cache_eviction` exists but is not wired in, and the pinning protocol is not implemented yet
-- Slot entries have a generation; a cache hit must match both the source's recorded generation and the target's self-cache flags, otherwise the source falls back to the path
-- `get_linkNode` returns the target node itself, not a slot address; the pointer is only valid while that node is alive and is not a stable cross-process handle
-- The library keeps a C++ class interface; a C ABI would need a separate opaque-handle wrapper layer and is intentionally not provided yet
-
-## Threading and locking
-
-- `privateMutex` protects the root pointer, tree structure, and HVcache slot table.
-- Public entry points that lock internally: `createChildren`, `put_data`, `get_data`, `erase_data`, `link_node`, `get_linkNode`, `free_nodeTree`, `~Tree256`. `link_node` may throw `std::bad_alloc` while holding the lock; RAII releases it during unwinding. `get_linkNode` returns a raw node pointer after unlocking, so its lifetime is the caller's responsibility.
-- Private helpers that require the caller to hold the lock: `_find_node`, `_node_isExist`, `_mount_node`, `_create_childrenArray`, `_can_putInto_cache`, `_remove_self_from_cache`, `_forget_link_cache`, `_put2cache`, `_get_linkNode`, `_cache_eviction`, `_find_from_cache`, `_free_nodeTree` (the destructor holds the lock while recursing into `_free_nodeTree`; the recursion itself does not lock again).
-- `free_nodeTree` refuses to release the root; public entry points take the lock once per call and do not call an already-locking public function.
-- No background thread runs today. If one is added for `_cache_eviction`, start it after construction completes, stop and join it before the destructor takes `privateMutex`, and never call already-locking public methods from the worker; the full checklist is in `docs/threading_design_notes.md`.
-
-## Contributing
-
-At this stage, **design discussion** matters more than code volume. Issues about node layout, cache policy, and persistence are welcome. Before opening a PR, please explain the problem it solves.
+- 256-way fanout consumes one byte per level; a path is a byte span rather than a NUL-terminated string.
+- A cross-branch link stores the target's byte path as copied data. Path resolution is the logical mechanism; a cached physical pointer is only a performance shortcut.
+- Cache admission is target-hit driven: after a link target's hit count goes above 15, the source node can record a pointer to the cached target. Hits validate the source's cached index and generation against a live slot and the target's self-cache flags; otherwise the source clears the stale record and looks up the path.
+- The cache is non-owning. `free_nodeTree` and tree destruction must evict/forget affected records before nodes are freed. This invariant is why cached targets cannot simply be deleted while still cached.
+- Paths are logical addresses, not strong object IDs: reuse of the same path can make an old link point at a new node. No revision/hash validation is implemented.
+- `get_linkNode` returns the node itself, not a slot address. It is not a stable cross-process handle.
 
 ## License
 
-[MIT](LICENSE), Copyright (c) 2026 Tyupoi-Chronoce. See [LICENSE](LICENSE) for the full text.
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (SPDX: `LicenseRef-MITNC-1.0`), Copyright (c) 2026 Tyupoi-Chronoce. See [LICENSE](LICENSE) for the full text, including the definitions of Excluded Parties and Excluded Uses.
+
+MITNC-1.0 is a source-available, custom MIT-style license with an exclusion for Anthropic, PBC and related parties as defined in the LICENSE. It is not an OSI-approved open-source license. It grants MIT-style permissions to everyone other than those Excluded Parties and does not restrict other commercial use. Earlier versions distributed under the MIT License remain available under those terms.
 
 ## Acknowledgements
 
-The project started as a discussion about "path as coordinate" — from `0xCC` mojibake, to cross-branch path redirection, to imagining the hot-path cache as a synapse. Thanks to everyone who is willing to help get it right.
+The project started as a discussion about "path as coordinate" - from `0xCC` mojibake, to cross-branch path redirection, to imagining the hot-path cache as a synapse. Thanks to everyone who is willing to help get it right.
 
 ---
 

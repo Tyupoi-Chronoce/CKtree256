@@ -1,200 +1,179 @@
 # AGENTS.md — CKtree256 (main)
 
-> 适用分支：`main`（稳定线）。
-> 最后更新：2026-11-16。
-> 本文件是项目级代理约定，补充用户级 `~/.dsh/AGENTS.md`；两者重叠时，项目里更具体的要求优先，但 git 安全、隐私和破坏性操作三条不得放宽。
-> 读它的时机：在本仓库改代码、跑测试、更新文档、拆分库或准备提交之前。
+> 适用分支：main（稳定线）。
+> 最后更新：2026-12-23。
+> 本文件是项目级代理约定，补充用户级 ~/.dsh/AGENTS.md；重叠时项目里更具体的要求优先，但 git 安全、隐私和破坏性操作三条不得放宽。
+> 读它的时机：在本仓库改代码、跑测试、更新文档、重建库或准备提交之前。
 
 ## 1. 项目是什么
 
-CKtree256 是一个实验性的 **256 叉字节基数树**（byte-radix tree），C++20，单个开发源文件，命名空间 `CKtree`，主类 `Tree256`。长期目标是用“逻辑字节路径”代替跨分支的裸指针，并用 HVcache 把热点跳转压到 O(1)。
+CKtree256 是一个实验性的 256 叉字节基数树（byte-radix tree），C++20，单文件开发源 classBasic.cpp，命名空间 CKtree，主类 Tree256。长期设计叫 PathLink-Graph (PLG)：字节路径是逻辑坐标，跨分支链接保存一份目标字节路径；HVcache 只是把频繁命中的目标解析成带 generation 校验的指针快捷路径。
 
-当前状态是 **pre-alpha structural prototype**，不是生产库。可以创建子节点数组、按路径读写/清除 `dataP`、按路径建立 link、按源路径解析 link、递归释放子树；但缓存淘汰还没有接入调用链，没有 pin、稳定节点句柄、路径失效检测、持久化、正式测试框架或构建系统。API 会变，**不要用于生产**。
+当前状态是 pre-alpha。已经实现按路径读写/清除数据、创建子数组、复制路径的 link、单跳/多跳取数据、递归释放子树、命中计数触发的缓存准入、手动缓存淘汰，以及可选的每树后台淘汰 worker。另有一个实际已编译并测试过的 C ABI 外观（extC）：进程级句柄注册表、new_tree/destroy_tree 和带 progress/success/value 的 result_* 包装。
+当前许可证已从 MIT 切换为 **MIT + NO CLAUDE License (MITNC-1.0)**（SPDX：`LicenseRef-MITNC-1.0`），Copyright (c) 2026 Tyupoi-Chronoce。以 LICENSE 原文为准；MITNC-1.0 是 source-available 的自定义许可，不是 OSI 开源许可。此前已按 MIT 发布的版本仍适用当时的 MIT 授权，不因这次变更而改变。
 
-分支关系：
+还没有：持久化、稳定节点句柄或 pin、路径 revision/hash 校验、内存上限、路径压缩、正式回归测试框架、CMake/CI、TSAN/ASan 结果。API 和 ABI 仍会变化，不用于生产。
 
-- `main`：稳定线，本文件所在分支。
-- `_with_template_dataType`：模板化实验线，允许更大胆的改动；不要把实验性改动直接搬到 `main`，除非用户明确要求并完成回归。
-- 两个常用工作区：`D:\ProgramOBJs__Local\CKtree256_mainT`（main）和 `D:\ProgramOBJs__Local\CKtree256`（template）。先跑 `git worktree list` 和 `git status -sb`，不要在错误的工作区改错分支。
+工作区：
+
+- main 工作树：D:/ProgramOBJs__Local/CKtree256_mainT（本文件所在分支）。
+- _with_template_dataType 是模板实验线，工作树通常是 D:/ProgramOBJs__Local/CKtree256；不要把实验改动直接搬进 main。
+- 先跑 git worktree list 和 git status -sb，确认目录、分支和未提交改动。
 
 ## 2. 文件所有权和事实来源
 
 | 路径 | 角色 | 规则 |
 |---|---|---|
-| `classBasic.cpp` | **开发源，唯一逻辑事实来源** | 主要改动在这里；按第 3 节规则先做副本，原件由用户决定是否合并 |
-| `_4lib_work/CKtree256.hpp` / `.cpp` | 从 `classBasic.cpp` 机械拆出的库格式 | 不把它当第二份手写源；源变化后重新生成/同步，并更新文件头的源 SHA |
-| `lib/CKtree256.hpp` / `lib/libCKtree256.a` | 预编译 MinGW-w64 静态库 | 不手改；由 `_4lib_work` 重新构建；GCC 14.2.0 / MinGW-w64 ABI，其他 ABI 不要复用 |
-| `smoke.cpp` | DSH 维护的 public API 冒烟测试 | 直接 include `classBasic.cpp`，不链接库；行为变化时补测试，不要削弱现有断言 |
-| `testMain.cpp` | 用户自己的实验入口 | **DSH 不编辑**，除非用户在当前请求中明确要求 |
-| `README.md` / `README.zh-CN.md` | 用户文档（中英双份） | 公开行为变化后两份都要同步；用户明确要求“更新 README”时可直接改 |
-| `docs/C_API_design.md` | C ABI 设计草案 | 状态是“未实现”，不要把草案描述当作已实现行为 |
-| `docs/threading_design_notes.md` | 后台淘汰线程的设计注意事项 | 同样是未实现草案；加线程前先按它核对生命周期和锁顺序 |
-| `version.md` | 版本标记 | 只在用户要求发版/改版本时改 |
-| `introduction.md` | 本地设计讨论 | 被 `.gitignore` 忽略，**不要提交、不要外发** |
-| `classBasic_Copy4AW.cpp` | 被忽略的旧副本/临时副本 | 不是事实来源；不要把它当源文件继续改，也不要提交 |
+| classBasic.cpp | C++ 实现的唯一逻辑事实来源 | 改行为改这里；按第 3 节副本规则，除非用户当前明确授权直接改。当前 1106 行。 |
+| libs/_stack.h.cpp | 节点池指针栈，被 classBasic.cpp 包含，用于缓存空闲槽索引栈 | 同 classBasic.cpp；不要忽略它对构造函数和析构的影响。 |
+| lib_extC.cpp | extC 实现：C ABI 类型、注册表、包装函数 | 当前 444 行；源码快照与实际头文件必须配套。有两个历史 unused helper；不要擅自把其编译警告当成新回归。 |
+| _4lib_work/CKtree256_extC.cpp | 生成的独立静态库源码（classBasic + stack + extC） | 不手写第二套逻辑。底层源或 extC 改变后要重新生成并重新编译；当前快照 64487 B。 |
+| _4lib_work/CKtree256_extC.h、CKtree256_extC.hpp | 两种实际已发布的 extC 头：C-first 显式实参版 / C++ 便利版 | 两者都供 C11 与 C++17+；.h 必须显式传全参，.hpp 在 C++ 下提供默认实参和初始化便利；ABI 相同，不能同 TU 同 include。.hpp 顶部注释记录快照源哈希。 |
+| lib/CKtree256_extC.h、CKtree256_extC.hpp、lib/libCKtree256_extC.a | 发布副本和预编译静态库 | .a 是 MinGW-w64 x86-64 / GCC 14.2.0 快照；不手改，由生成的 cpp 重建。头文件改注释不要求重建 archive，但声明/ABI 改动必须重建。 |
+| docs/C_API_design.md | 现在的 extC API reference，不是未实现草案 | 行为变化后更新；源行号只是辅助，引用前读源码。 |
+| docs/threading_design_notes.md | 已实现的锁、worker、缓存准入/淘汰说明与边界 | 不要把它改回“将来计划”；实现变化就同步。 |
+| README.md、README.zh-CN.md | 用户文档（中英双份） | 公开行为、构建命令、限制变化后两份同步；明确要求更新 README 时可直改。 |
+| smoke.cpp | DSH 维护的 public API 冒烟测试 | 直接 include classBasic.cpp，不链接库；不削弱现有断言，任务允许时再扩展。 |
+| testMain.cpp | 用户自己的实验入口 | 默认不编辑；除非当前请求明确要求。 |
+| version.md | 版本标记 | 只在用户明确要求改版本/发版时改。 |
+| introduction.md | 本地早期设计讨论，被 gitignore | 不提交、不外发；不要当当前设计事实。 |
+| *_Copy4AW.* | 旧副本/临时副本，gitignore | 不作事实来源，不提交。 |
+
+旧 _4lib_work/CKtree256.hpp + .cpp 和 lib/CKtree256.hpp + lib/libCKtree256.a 是 2026-11 的 C++ 拆分，落后于当前 extC、缓存和 worker，不要链接或当成当前库。test/ 下其实是 2026-12-21 的 ignore 历史测试快照，只当历史记录，不能当本轮证据。
 
 ## 3. 修改文件的硬规则
 
-1. **先读后改。** 不改没读过的文件；不凭记忆猜当前实现。
-2. 修改**已存在**的项目文件前，先在旁边创建 `<原名>_Copy4AW.<后缀>`，所有编辑只作用在副本上；原件不动，是否合并由用户决定。新建文件、`.dsh/` 内文件不适用。
-3. 副本合并后（或用户自行合并、内容一致后）默认删除副本，不要长期堆 `_Copy4AW` 文件。
-4. 直接编辑的例外只按用户当前请求判断：用户明确说“更新 README”时可以改 README；`testMain.cpp` 属于用户，默认不动。`smoke.cpp` 虽然由 DSH 维护，仍是既有项目文件；除非当前请求明确要求改 smoke，否则先副本或先确认。
-5. **不执行 commit / push / 建远程库 / `reset --hard` / `filter-repo` / 强推 / 删分支**，除非用户在当前回合明确委托。代做前先备份，报告里写明“已代做 / 未推送 / 改动未提交”。
-6. 破坏性操作（删除、移动、改名）先核对绝对路径，优先可还原方式；不清理来源不明的历史文件。
-7. 不引入第三方依赖、构建系统、CMake、CI 或新线程模型，除非任务明确要求；当前保持“单文件源 + 手写拆分 + 静态库”的形态。
-8. 临时探针、`.o`、`.exe`、测试输出放到临时目录或已忽略位置，不留在源码树里。
+1. 先读后改，不凭旧记忆或旧行号猜当前实现。
+2. 默认：修改已有项目文件前先在同目录生成 原名_Copy4AW.后缀，只改副本，原件由用户合并；合并一致后默认删副本。新建文件和 .dsh/ 内部文件例外。用户当前请求明确授权直接改时以该授权为准（2026-12-23 已授权直接改 README、docs 和 extC 头注释；同日用户明确要求将 LICENSE 从 MIT 改为 MITNC-1.0，已改；未授权提交）。
+3. 不执行 commit / push / 建远程库 / reset --hard / filter-repo / 强推 / 删分支，除非用户当前回合明确委托；代做前备份，并报告已代做/未推送/改动未提交。
+4. 破坏性操作先核对绝对路径，优先可恢复方式；不清理来源不明的历史文件。
+5. 不引入第三方依赖、构建系统、CMake、CI 或新线程模型，除非任务明确要求；保持“单源 + 手写/生成快照 + 静态库”。
+6. 临时探针、.o、.exe、测试输出放 TEMP 或已忽略位置，不要留在源码树。
+7. 修改已存在的 .cpp 后，不要顺手清理旧拼写、重构无关函数或改 testMain.cpp。
 
 ## 4. 构建和验证
 
-本机工具链是 w64devkit 的 GCC 14.2.0；`.vscode/tasks.json` 指向 `C:\mingw64\w64devkit\bin\g++.exe`。命令行用 `g++` 即可。**所有 C++ 改动必须在 `-Werror` 下零警告通过。**
+本机工具链：C:/mingw64/w64devkit/bin/g++.exe，GCC 14.2.0；也可用 gcc 编 C。项目的 C++ 变更必须在 -Werror 下零警告。当前验证 flags：
 
-### 4.1 单文件源与 smoke
+-std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror
 
-```bash
-g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -c classBasic.cpp
-g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror smoke.cpp -o smoke
-./smoke
-```
+### 4.1 单文件源、smoke 和 testMain
 
-smoke 的预期输出必须恰好包含这两行，并以 0 退出：
+在 main 工作树根：
 
-```text
+- g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror smoke.cpp -o smoke.exe
+- ./smoke.exe（PowerShell 写 .\smoke.exe）
+- g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror testMain.cpp -o testMain.exe
+- ./testMain.exe（PowerShell 写 .\testMain.exe）
+
+smoke 必须 exit 0，并且输出恰好包含：
 [smoke] put_data / get_data / erase_data / createChildren / link_node / get_linkNode / free_nodeTree OK
 [smoke] target-side hitCounts_4beJumped admission, cache hit, relink and cached-target free OK
-```
 
-`testMain.cpp` 只做编译/运行检查，不是测试覆盖来源：
+testMain.cpp 是带诊断输出的 demo，不是覆盖来源；它可编译并 exit 0 不等于所有边界正确。需要边界验证就写 TEMP 探针。
 
-```bash
-g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror testMain.cpp -o testMain
-./testMain
-```
+### 4.2 extC 头和静态库
 
-### 4.2 库格式拆分和静态库
+当前发布静态库由生成的 _4lib_work/CKtree256_extC.cpp 构建：
 
-源码改动后，先确认 `_4lib_work` 已同步，再重建库：
+- g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -c _4lib_work/CKtree256_extC.cpp -o CKtree256_extC.o
+- ar rcs lib/libCKtree256_extC.a CKtree256_extC.o
 
-```bash
-g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -c _4lib_work/CKtree256.cpp -o CKtree256.o
-ar rcs lib/libCKtree256.a CKtree256.o
-cp _4lib_work/CKtree256.hpp lib/CKtree256.hpp
-```
+C++ consumer：g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror app.cpp -Ilib lib/libCKtree256_extC.a -o app.exe
+C consumer：gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -Ilib -c app.c -o app.obj，然后用 g++ app.obj lib/libCKtree256_extC.a -o app.exe 链接。
+头文件语法检查：g++ -std=c++20 ... -fsyntax-only；gcc -std=c11 ... -fsyntax-only。
 
-consumer 验证：
+两份头都可用于 C11 与 C++17+。.h 是显式实参风格：init(65535)、new_tree(255,false,true,false)、get_linkData(h,k,1)、cache_eviction(h,false,false,8u)。.hpp 在 C++ 下提供默认实参/初始化宏；不要在一份 TU 同时 include .h 和 .hpp。get_linkNode 目前故意没有 extern "C"，只在 C++ 可见；其他 15 个函数和常量是 C linkage。不要为了“统一”给它加 EC。
 
-```bash
-g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -Ilib app.cpp lib/libCKtree256.a -o app
-./app
-```
+注意：直接 g++ ... -Werror -c lib_extC.cpp 仍有原有的 unused packNodeHandle / isValidPath 警告；生成的 _4lib_work/CKtree256_extC.cpp 把两个 helper 标了 [[maybe_unused]]，严格构建发布库可通过。不要把生成的 .cpp/.h 当成第二手写源去改逻辑。
 
 ### 4.3 本机限制
 
-- **没有 ASan**（`-lasan` 不可用），不要声称跑过 AddressSanitizer。
-- 访问冲突可能被 Windows WER 挂起而不是立刻返回；写探针时先安装 `SetUnhandledExceptionFilter` / `SetErrorMode(SEM_NOGPFAULTERRORBOX)`，才能稳定拿到 `0xC0000005`。
-- 没有正式测试框架、CMake、CI；不要编造“测试全部通过”。证据只能是实际命令、退出码和输出。
-- 过滤器 `filter.stripws` 只在当前 repo-local 配置里生效；其他 clone 不保证自动去尾空格。
+- 没有 ASan（-lasan 不可用），不要声称跑过 AddressSanitizer；没有 TSAN 结果。
+- 访问冲突可能被 Windows WER 挂起而不是立刻退出；需要拿 0xC0000005 的临时探针先 SetUnhandledExceptionFilter / SetErrorMode(SEM_NOGPFAULTERRORBOX)。
+- 没有正式测试框架、CMake、CI；只能引用实际命令、退出码和输出。
+- 源码中的 time_point 用 libstdc++ 私有 std::chrono::_V2::steady_clock::time_point；别声称跨标准库可移植。
 
-## 5. 当前 API 和不可破坏的契约
+## 5. 当前 API 与不可破坏的契约
 
-public API（以当前 `classBasic.cpp` 为准）：
+C++ 实现的 public 入口（以 classBasic.cpp 为准）：
 
-```cpp
-Tree256(size_t HVcache_size = HVcache_minSize); // 当前不是 explicit
-bool createChildren(uint8_t* nodePathP, size_t length);
-bool put_data(uint8_t* nodePathP, size_t length, void* dataGP);
-void* get_data(uint8_t* nodePathP, size_t length);
-bool erase_data(uint8_t* nodePathP, size_t length);
-bool link_node(uint8_t* dst_nodePathP, size_t from_dstNodePath,
-               uint8_t* linkPathP, size_t length_linkedPath);
-treeNode* get_linkNode(uint8_t* nodePathP, size_t length);
-bool free_nodeTree(uint8_t* nodePathP, size_t length);
-```
+- 构造 Tree256(size_t HVcache_size=HVcache_minSize, bool Auto_Cache_Eviction=false, bool use_HVcacheStack_2speedUP=false, bool print_debugInfo=false)；Tree256 不可复制。能抛异常；cache 长度由 max(255, HVcache_size) 决定。
+- bool createChildren(uint8_t* path, size_t length)；path 对应节点必须已存在，有子数组则返回 true，否则分配 256 个 nullptr 的数组；不会创建中间节点。
+- bool put_data(uint8_t*, size_t, Type*)；data 非空，创建缺失的中间节点并把非拥有指针写到该路径；覆盖不释放旧数据；分配可抛 std::bad_alloc，不保证失败时完整回滚。
+- Type* get_data(uint8_t*, size_t)；路径缺失和节点无 data 都返回 nullptr；不拥有返回值。
+- bool erase_data(uint8_t*, size_t)；只清 dataP，不删节点、不剪枝；路径存在即 true。
+- bool link_node(uint8_t* dst, size_t dstLen, uint8_t* target, size_t targetLen)；两端节点都要存在，复制目标路径，替换旧链接并释放旧路径；分配可抛 bad_alloc。
+- treeNode* get_linkNode(uint8_t*, size_t)；源节点的目标节点，裸指针；可能为 nullptr（无链接/目标被删/源不存在）。返回后锁已释放；无 pin；目标 free 或树销毁后失效。不要把它当稳定句柄。
+- Type* get_linkData(uint8_t*, size_t, size_t jump_times=1)；jump=0 读起点数据，否则恰跳 jump_times 次；任一跳断/数据无则 nullptr；每跳走 _get_linkNode，会更新命中统计。
+- bool free_nodeTree(uint8_t*, size_t)；递归释放非根子树、复制路径和对应缓存记录，不释放用户 data；根/不存在返回 false；深树可能栈溢出。
+- bool cache_eviction(bool sweep=false, bool hit_downGrade=false, uint8_t penalty_value=8u)；auto_cache_eviction=true 时不做并返回 false。
+- float64_t get_cacheHit_rate()；没有 link 跳转时返回 0.0，否则累计 cacheHit / linkJump，不是百分比。
+- bool get_backThread_alive()；只是 auto_cache_eviction ? !backThread_failed : false 状态标志，不是 OS 存活探测。
 
-构造函数当前不是 `explicit`，`Tree256 tree = 1024;` 这类隐式转换在语言上可行；这不是团队约定，只是现状。
+通用路径契约：路径是 uint8_t 字节序列 + 显式 size_t length；nullptr+0 是根，nullptr+正长度非法（但 _node_isExist 本身拒绝 nullptr，public 的 0 长度路径由 _find_node 先处理）；0x00 是普通字节。数据指针非拥有：树从不 delete 数据对象。路径不是跨删除/复用的强身份：无 revision/hash，目标被删后同路径新节点可能继承旧链接。
 
-契约：
+extC API：实际类型是 TreeHandle_large { uint64_t generation; uint32_t slot_index; }（generation 是 8 字节，slot_index 4 字节；x86-64 sizeof 16，含对齐填充，不是打包 64 位整数）。init 设置进程级 registry 容量（1..UINT32_MAX-1，一次性，不能 resize/reset）；new_tree 未初始化时自动 init(65535)，用完槽返回零句柄；destroy_tree 只接受活的匹配 generation，槽可复用且旧代被拒绝；generation 为 UINT64_MAX 的槽 retired。每个 result_* 的 progress 0=句柄形态不合法，1=形态通过但未初始化/槽无树/generation 不匹配，2=方法已调用；success=true 只表示调用正常返回，value=false/NULL/NaN 可能是正常业务值。操作包装对整个锁内检查+调用 try/catch(...)，普通 C++ 异常返回 success=false（到达方法则 progress=2）。registry 用单个全局 mutex，把不同树也串行化；destroy_tree 锁外析构 Tree256；init/new_tree/destroy_tree/live_tree_count/get_capacity 不是 result_*。详细信息在 docs/C_API_design.md。
 
-- **路径 = 字节序列 + 显式长度**。`nullptr + 0` 表示根；`nullptr + length > 0` 非法；`0x00` 是普通字节，不是终止符；`{'A'}` 和 `{'A','B'}` 是不同节点。
-- `dataP` 是**非拥有**指针：树从不 delete 它；调用方负责生命周期。重复 `put_data` 只覆盖指针，不释放旧数据；`erase_data` 只清空 `dataP`，不删除节点、不剪枝。
-- `get_data` 无法区分“路径不存在”和“节点存在但没有 data”，两者都返回 `nullptr`。
-- `link_node` 要求源节点和目标节点都已存在；目标路径会被复制（可能抛 `std::bad_alloc`）；重复 link 会替换旧路径。
-- `get_linkNode(path, len)` 的 `path` 是**源节点**路径；返回目标节点的裸 `treeNode*`。它不是稳定句柄，目标被 `free_nodeTree` 后立即失效；缓存命中时返回目标节点本身，不返回槽地址。
-- `free_nodeTree` 递归释放子树、每个节点复制的 external path 和它自己的缓存槽；**不释放 dataP**；**不允许释放根**；键很深时递归深度等于键长，作者已知并接受栈溢出的风险。
-- 公开 `bool` API 里，`link_node` 的路径复制会抛 `std::bad_alloc`；`createChildren` / `put_data` 的分配也可能抛。需要 no-throw 的调用方必须自己 catch。
+## 6. 缓存、线程和生命周期现状
 
-## 6. 缓存、链接和生命周期的现状
+- HVcache 实际分配 size0f_HVcache+1 个 treeNode*，槽 0 哨兵；有效槽 1..size。额外 *_aliveState、*_generation 数组；可选 _stack<size_t> HVcache_freeSlots_stack 存空闲索引（当 speedUp 开）。缓存命中仍校验 alive/pointer/generation、目标 self_in_cache/self_cacheIndex。
+- 目标 hitCounts_4beJumped 饱和递增到 > minCounts_move2cache(15) 后，_put2cache 会把目标放入空槽并让源记录 linkNode_cacheIndex/Generation 和 is_linkNode_targetCached。若无空槽且 auto 开，则 ++cache_admissionFailures、backThread_evictionRequested=true、notify_one。命中时累计 cacheHit_timesCount 和 linkJump_timesCount；过期记录清掉后回退路径解析。它不是 LRU。
+- cache_eviction：hit_downGrade 把所有活命中计数 *=0.8（整数截断）；sweep 逐出计数 <=15 的槽，被逐出的计数再减 penalty（floor 0）；sweep 没逐出且表满则逐出 least-hit 一个；返回值 true 表示至少逐出一项。它还会修 broken slots（alive 与 pointer 不一致），但已知修这些分支不调整 cache_usedSlots；这是遗留问题。
+- 自动模式默认关。构造 auto_cache_eviction=true 时，所有数组/栈初始化后、unique_ptr 还拥有后备存储时在 try 内启动 std::thread(&Tree256::_thread_loop,this)；线程构造抛异常时 catch 清空裸成员指针再 throw，让 unique_ptr 释放；成功后才 release。每实例最多一个 worker（无线程池），_thread_loop noexcept，内部 catch(...) 置 backThread_failed=true。
+- worker 持 privateMutex，在 backThread_CV.wait_for 上等；初始 16 秒超时，谓词检查 backThread_evictionRequested || backThread_stopRepuested；醒来按 cache 占用和 usedSlots 增速在 8/16/32/128 秒间调等待；need_eviction = request || occupancy > 0.86；need_eviction 为真时调用 _cache_eviction(true,true)（默认 penalty 8）；否则 running_times%5==0 做 sweep（penalty 4），else 若 %7==0 做 sweep（penalty 8），else 若 %3==0 做 hit_downGrade（penalty 4），其余轮不做事。
+- 析构：在锁内置 backThread_stopRepuested=true 并释放锁后 notify_all；在拿 privateMutex 之前 join（worker 可能持有该锁）；再拿锁 _free_nodeTree(&rootNodeP)，delete[] cache 数组/alive/generation。lock 顺序不能反过来；不要在 worker 内调用会加锁的 public API。
+- privateMutex 保护树结构、链接记录、HVcache、统计和 worker 状态。public 方法每次只取该锁一次，private helper 要求调用方持锁且不得再锁。_find_node 仍用 tempNodeP_4easyFind 字段做隐式 scratch（锁保护，但不是局部变量）；注意异常/重入。
+- 没有 pin，缓存不拥有节点；free_nodeTree、析构和缓存校验路径会在正常流程维护 cache 不变量，但没有 public pin。返回的 get_linkNode 指针跨线程与 free/析构竞态由调用方承担。
+- _tree_IDG 已用 atomic。线程和缓存只在普通成功路径和临时探针上实测过；没有 TSAN/ASan，不能声称完整线程安全。
 
-- HVcache 是**非拥有**的指针表：`size0f_HVcache + 1` 个槽，槽 0 是哨兵；最小缓存 0xff 个槽。
-- 缓存准入按**目标节点**的 `hitCounts_4beJumped` 判断，阈值 `minCounts_move2cache = 0x0f`；三个命中分支都要饱和递增，不能回绕。
-- 槽有 generation；源节点记录 `linkNode_cacheGeneration`，缓存命中要同时校验索引、generation、目标节点自身的 `self_in_cache` / `self_cacheIndex`。槽失效时清源记录并回退到路径查找。
-- `_cache_eviction(bool sweep, bool hit_downrade, uint8_t penalty)` 已有 sweep、惩罚和“满表时淘汰最少命中”的兜底，**但当前没有任何调用方**；后台 worker 也没有实现。不要声称“缓存淘汰已经可用”。
-- 没有 pin/引用计数；缓存里的节点不能被直接 delete。`free_nodeTree` 会先 `_remove_self_from_cache`，但当前没有“节点正被外部使用”的保护。
-- 路径没有 revision/hash 校验；结构变化后旧路径可能静默指向另一个节点。不要把它描述成“零悬垂指针已完全实现”。
-- 没有稳定的 public 节点身份/句柄；`get_linkNode` 的返回值只在目标节点存活且调用方保证不被并发释放时有效。
+## 7. 文档、快照和库同步
 
-## 7. 锁和线程
+用户明确要求更新文档（2026-12-23）：README 中英文、docs/C_API_design.md、docs/threading_design_notes.md、AGENTS.md 和两版 extC 头注释已经按当前实际实现更新。之后 public 行为或内部关键逻辑变化，按顺序：
 
-- `privateMutex` 保护根指针、树结构和 HVcache 槽表。
-- public 入口每次调用只加一次锁；private helper（`_find_node`、`_node_isExist`、`_mount_node`、`_create_childrenArray`、`_can_putInto_cache`、`_put2cache`、`_get_linkNode`、`_cache_eviction`、`_remove_self_from_cache`、`_forget_link_cache`、`_free_nodeTree`）要求调用方已经持锁。
-- 不要在 private helper 里再锁一次；不要在持锁时调用会自己加锁的 public 方法。
-- 析构函数持锁后递归 `_free_nodeTree`；递归本身不再加锁。
-- 将来加淘汰线程时，必须按 `docs/threading_design_notes.md`：构造最后启动 worker，析构先 stop/notify/join 再拿锁，worker 只调用持锁 private helper，异常不得逃出线程函数。**不要先实现线程再补锁顺序。**
+1. README.md 和 README.zh-CN.md 两份同步，状态/构建/限制/TODO 都要一致。
+2. docs/C_API_design.md（事实参考）和 docs/threading_design_notes.md（线程/缓存行为）检查是否漂移。
+3. smoke.cpp 是否仍通过，是否补最小覆盖；不要削弱已有断言。
+4. 重建生成的 _4lib_work/CKtree256_extC.cpp（classBasic + libs/_stack.h.cpp + lib_extC.cpp 的当前快照）；_4lib_work 与 lib 的两个头文件副本同步；重新编译 .a 并跑 C++ 和 C consumer。新的头注释中 snapshot 源 SHA/size 要与实际一致。
+5. 旧 _4lib_work/CKtree256.* 和 lib/libCKtree256.a 仍是过期遗留，别误改/误发为当前。
+6. version.md 只在用户要求发版时改。
 
-## 8. 文档、拆分和库的同步
+docs 里的行号只是辅助，引用前重新读源码。旧 test/ 报告不要当当前证据。
 
-改变了 public 行为或内部关键逻辑后，按以下顺序检查：
+## 8. Git 和工作区
 
-1. `README.md` 和 `README.zh-CN.md`：API、状态、限制、构建命令、TODO 是否仍准确；两份要同步。
-2. `smoke.cpp`：现有断言是否仍成立；新增行为是否有最小覆盖；不要删掉已有场景。
-3. `_4lib_work/CKtree256.hpp` / `.cpp`：从 `classBasic.cpp` 同步类声明和实现；文件头的源 SHA 要更新。
-4. `lib/CKtree256.hpp` 和 `lib/libCKtree256.a`：按 4.2 重建；consumer 重新跑。
-5. `docs/C_API_design.md`、`docs/threading_design_notes.md`：它们引用的行号和源 SHA 会漂移；至少更新基线说明，不要留“当前源码”的旧哈希。
-6. `version.md`：只在用户要求发版时改；不要把未验证的改动写成新版本。
+- 先用 git worktree list / git status -sb 确认 main 或 template 工作区；不要跨工作区 git switch。
+- 默认不 commit / push / merge / rebase / amend 已推送提交 / force push；只有用户当前回合明确委托才做，报告写清状态。
+- 提交前看 git status --short、git diff --cached --stat、git diff --cached --check。VSCode 的 Commit 只提交 staged。
+- 只 stage 当前请求相关文件，不顺手 git add -A；不要碰未知历史或别人的未提交改动。
+- .gitattributes 中 filter.stripws 会对 C++ 去尾空白，*.md 设 whitespace=-trailing-space；不要为“干净”删 Markdown 两空格硬换行。
+- 不删或重置未知历史；FS_STALE_VERSION 时先重读再重试。
 
-文档里的行号只是辅助，**引用前重新读源码核对**；不要凭旧行号下结论。
+## 9. 代码风格和改动边界
 
-## 9. Git 和工作区
+- 保持 Tree256、treeNode、private helper 前缀 _、C++20 单文件源等既有风格；不要为现代化整体改写。
+- 最小改动，不顺手重命名/格式化/重构无关函数。
+- 注释可解释前置条件、失败模式、锁和生命周期；用户回复中文，代码注释可用英文（2026-12-23 用户要求 extC 头注释英文）。
+- 新 API 前先定清楚路径语义、数据所有权、失败/异常语义、锁、缓存和句柄生命周期；说不清先写设计。
+- 测试优先放 smoke.cpp（若任务允许）或 TEMP 探针；testMain.cpp 留给用户。
 
-- 先跑 `git worktree list` 确认当前是 main 还是 template 工作区；不要在 main 工作区里 `git switch` 到 template，反之亦然。
-- 默认**不 commit / 不 push / 不 merge / 不 rebase / 不 amend 已推送提交 / 不 force push**；只有用户当前回合明确委托才做，并在报告里写清楚状态。
-- 提交前检查 `git status --short`、`git diff --cached --stat` 和 `git diff --cached --check`。VSCode 默认“Commit”只提交 staged；不要因为按了 Commit 就以为工作区所有改动都进去了。
-- 只 stage 本次请求相关的文件；不要顺手 `git add -A` 把无关改动、临时探针或旧副本带进去。
-- `.gitattributes` 的 `filter.stripws` 会去 C++ 源文件尾空格；`*.md` 设置了 `whitespace=-trailing-space`，Markdown 两空格硬换行合法且不会被 `git diff --check` 报错，不要为了“干净”把有意义的硬换行删掉。
-- 不删除未知历史文件；不覆盖别人的未提交改动；遇到 `FS_STALE_VERSION` 先重读再重试。
+## 10. 当前已知缺口（别把 TODO 当完成）
 
-## 10. 代码风格和改动边界
+- 无持久化/稳定节点句柄/pin；extC 也只提供实例句柄。get_linkNode 是瞬时裸指针且 C++ only。
+- 无路径 revision/hash：目标删除后同路径新节点会让旧链接解析过去。
+- cache_usedSlots 在 broken-slot 修复分支不维护（见 _cache_eviction 的 !alive/node==nullptr 修复）。
+- 每个节点有子数组就分配 256 指针（x86-64 2 KiB）；无路径压缩/位图/pool/内存上限。很深子树递归爆栈风险已知，调用方应分段释放。
+- tempNodeP_4easyFind 仍是隐式共享 scratch；_find_node 有重复遍历。
+- worker 为每实例一线程，自适应周期未调；无 TSAN/ASan、无正式并发压力证据。get_linkNode 与并发 free/析构不安全。
+- extC 全局单 mutex 串行所有句柄调用；错误码只有 progress/success/value，无法细分失败；registry 不能重置；get_linkNode 暂不导出 C 符号；lib_extC.cpp 直接 strict 编译有历史 unused helper 警告（生成的库源码加 maybe_unused 后通过）。
+- 旧 C++ split 库过期；test/ 是旧快照且 ignored；没有 checked-in extC/C 回归测试。
+- time_point 用 libstdc++ 内部类型；预编译 archive 只保证 MinGW-w64 x86-64 GCC 14.2.0。
+- 源码中 backThread_stopRepuested 等旧拼写仍在，别把它们当新错字批量重命名。
 
-- 保持现有风格：`Tree256`、`treeNode`、private helper 前缀 `_`，C++20，单文件源；不要为了“现代化”整体重写。
-- 只做任务要求的最小改动；不顺手重命名、不顺手改格式、不顺手重构无关函数。
-- 注释要解释“为什么”和生命周期/锁前提，不只复述代码；现有英文注释可以保留，回复用户用中文。
-- 新增 public API 前先确认：路径语义、data 所有权、失败返回、锁、缓存/句柄生命周期是否说得清。说不清就先写设计，不要直接加接口。
-- 新增测试优先放 `smoke.cpp`（如果任务允许改 smoke）或临时探针；`testMain.cpp` 留给用户。
+## 11. 交付和汇报
 
-## 11. 当前已知缺口（不要把 TODO 当已完成）
+被要求“看一下/审查”时只读，除非用户明确授权改；结论先行，列 P0/P1/P2，给 文件:行号、命令输出或哈希证据，写明未验证项。
 
-- 缓存淘汰没有调用方；没有后台 worker、没有 pin、没有淘汰的直接测试。
-- 没有稳定节点句柄；`get_linkNode` 返回裸指针，`free_nodeTree` 后悬垂。
-- 没有路径 revision/hash 校验；结构变化后旧路径可能指向错误节点。
-- 没有持久化；`childFP` 仍是裸指针，不能直接 dump。
-- 每个节点固定 256 个指针（约 2 KB），稀疏树浪费明显；bitmap + compact array / ART 布局仍待做。
-- `tempNodeP_4easyFind` 仍是隐式共享状态；`_find_node` 的重复遍历是已知问题。
-- 没有并发测试、正式测试框架、CMake、CI；本机没有 ASan。
-- `_4lib_work` / `lib` / docs 的源哈希可能落后于 `classBasic.cpp`；改源后必须重新核对。
+被要求改时按当前授权的副本规则；报告：结论（改了什么、是否通过）/ 证据（命令、退出码、关键输出、文件哈希或行号）/ 遗留隐患 / 未验证项 / 下一步或待用户决定。
 
-## 12. 交付和汇报
-
-被要求“看一下/审查”时：**只读**，不要改文件；结论先行，列 P0/P1/P2，给 `文件:行号`、命令输出或哈希证据，明确哪些没验证。
-
-被要求“改一下/实现”时：按第 3 节副本规则做；完成后报告：
-
-1. 结论（改了什么、是否通过）；
-2. 证据（构建/运行命令、退出码、关键输出、文件哈希/行号）；
-3. 遗留隐患；
-4. 未验证项；
-5. 下一步/需要用户决定的事。
-
-没有证据就不要写“已完成”。不要用“应该是/大概/可能”代替实际测试；不确定就写“未验证”。
-
----
-
-最后提醒：这是用户长期维护的实验项目，`classBasic.cpp` 是唯一源。优先保持它能编译、能跑 smoke、边界条件说得清，再谈缓存、线程和持久化。
+无证据就不要写“已通过/全部正确”。不要用“应该/大概/可能”代替实测；不确定就写“未验证”。

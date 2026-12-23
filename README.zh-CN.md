@@ -1,151 +1,120 @@
 # CKtree256
 
-一个实验性的 **256 叉基数树**（byte-radix tree）实现。长期目标是给树内/跨分支的节点引用找到一种「可持久化、跨进程、无悬垂指针」的表达方式：用**逻辑字节路径**代替裸指针，并用**热路径缓存**把跨分支跳转摊平成 O(1)。
+[English](README.md) · 简体中文
 
-**语言：** [English](README.md) · 简体中文
+一个实验性的 256 叉字节基数树：用按路径寻址的跨分支链接和树内热路径缓存，把「路径即坐标」做成一个 C++20 原型，并附带一层小型 C ABI 外观。它不是可用于生产的索引。
 
----
+## 概览
 
-## 项目简介
+长期设计叫 **PathLink-Graph（PLG）**：每条树边消费路径的一个字节，所以 key 是显式长度的字节序列（0x00 是普通字节），树深等于字节数。节点可以保存一个不拥有所有权的数据指针、一个按需分配的 256 项子节点数组，以及一份以复制字节路径表示的目标链接。链接可以直接解析为节点（`get_linkNode`），也可以连续跳转取终点数据（`get_linkData`）。被频繁命中的目标会进入一个有界的指针缓存，后续路径解析可以走带 generation 校验的缓存快捷路径。
 
-长期设想见设计文档 `introduction.md`（暂未公开，见 `.gitignore`）。本仓库目前包含：
+**状态：** pre-alpha。API 和 ABI 仍在变动，请勿用于生产。最近变动见 [version.md](version.md)。本 README 描述 2026-12-23 的源码状态。
 
-- `classBasic.cpp`：单文件开发版实现，冒烟测试直接包含它；
-- `smoke.cpp`：DSH 维护的 public API 冒烟测试；
-- `testMain.cpp`：作者自用的实测入口，目前保留为可编译的最小占位；
-- `_4lib_work/CKtree256.hpp` + `.cpp`：当前的**库化拆分**，由 `classBasic.cpp` 生成（2026-11-16）；
-- `lib/libCKtree256.a` + `lib/CKtree256.hpp`：对应的 MinGW-w64 静态库和头文件；
-- `docs/C_API_design.md`：未来 C ABI 的设计草案（未实现）；
-- `docs/threading_design_notes.md`：计划中的后台缓存淘汰线程的注意事项。
+## 仓库结构
 
-> **状态：pre-alpha，结构性原型。**
-> 已能按字节路径创建子指针数组、读写 / 清空 `dataP`、按逻辑路径把两个已存在节点链接起来、按源路径用 `get_linkNode(path, len)` 解析链接、递归释放子树。HVcache 有「目标节点被跳转次数阈值 + 空槽准入」、每槽 generation 校验，还有一个私有的 `_cache_eviction`（sweep / 惩罚 / 最少命中次数兜底）；淘汰辅助函数还没有接到准入流程或后台线程，也没有 pin。
-> **还没有**缓存淘汰的接线和后台线程、pin、公开且稳定的 node 句柄/身份、结构变化后的路径校验、持久化、正式测试框架和构建系统。`get_linkNode` 现在接收路径并返回 `treeNode*`；这个指针是内部节点地址，不是稳定句柄，只在节点存活期间有效。
-> 接口会大改，**不要用于生产**。
-
-## 目录
-
-| 文件 / 目录 | 说明 |
+| 路径 | 用途 |
 |---|---|
-| `classBasic.cpp` | 单文件开发版实现（头文件式 .cpp，无 `main`、无 include guard）；`smoke.cpp` 直接包含它 |
-| `smoke.cpp` | DSH 维护的 public API 冒烟测试（包含 `classBasic.cpp`，不链接静态库） |
-| `testMain.cpp` | 作者自用的实测入口；DSH 不再编辑它 |
-| `_4lib_work/CKtree256.hpp` | 库化拆分的 public header（当前 API，仅类声明） |
-| `_4lib_work/CKtree256.cpp` | 库化拆分的类外实现（当前 API） |
-| `lib/libCKtree256.a` | 由当前拆分构建的静态库（C++ ABI，GCC 14.2.0 / MinGW-w64） |
-| `lib/CKtree256.hpp` | 随库分发的头文件（`_4lib_work/CKtree256.hpp` 的副本） |
-| `docs/C_API_design.md` | C ABI 设计草案，未实现 |
-| `docs/threading_design_notes.md` | 计划中的缓存淘汰线程：生命周期、锁顺序和指针存活期注意事项 |
-| `introduction.md` | 最初的设计讨论，本地保留、未入库 |
-| `README.md` | 英文版主 README |
-| `README.zh-CN.md` | 中文版 README（本文件） |
-| `LICENSE` | MIT 许可证 |
+| [classBasic.cpp](classBasic.cpp) | C++ 实现（`CKtree::Tree256`、`CKtree::treeNode`），树本身的唯一权威源。 |
+| [libs/_stack.h.cpp](libs/_stack.h.cpp) | 带节点池的小型指针栈，由 `classBasic.cpp` 包含，用作可选的缓存空闲槽索引栈。 |
+| [lib_extC.cpp](lib_extC.cpp) | C ABI 外观：句柄注册表、生命周期函数，以及包装 `Tree256` 的 `result_*` 操作。它包含 `classBasic.cpp`。 |
+| [_4lib_work/CKtree256_extC.h](_4lib_work/CKtree256_extC.h) | C 优先的显式实参头文件；C11 与 C++17+，无默认实参和宏。 |
+| [_4lib_work/CKtree256_extC.hpp](_4lib_work/CKtree256_extC.hpp) | ABI 相同的 C++ 便利头文件，提供默认实参和初始化宏。两个头不要放进同一个翻译单元。 |
+| [_4lib_work/CKtree256_extC.cpp](_4lib_work/CKtree256_extC.cpp) | 由 `classBasic.cpp` + `libs/_stack.h.cpp` + `lib_extC.cpp` 生成的独立快照，用来编译静态库。 |
+| [lib/CKtree256_extC.h](lib/CKtree256_extC.h)、[lib/CKtree256_extC.hpp](lib/CKtree256_extC.hpp)、[lib/libCKtree256_extC.a](lib/libCKtree256_extC.a) | 当前头文件副本和预编译静态库（MinGW-w64 x86-64，GCC 14.2.0）。 |
+| [docs/C_API_design.md](docs/C_API_design.md) | 已实现的 extC API 及其生命周期规则。 |
+| [docs/threading_design_notes.md](docs/threading_design_notes.md) | 已实现的锁、后台线程、缓存准入和淘汰行为，以及边界。 |
+| [smoke.cpp](smoke.cpp)、[testMain.cpp](testMain.cpp) | 独立 demo，直接包含 `classBasic.cpp`：smoke 测简短的成功路径，testMain 输出详细调试统计。它们不是完整测试套件。 |
+| [version.md](version.md)、[AGENTS.md](AGENTS.md) | 版本变动与项目约定。 |
 
-> 维护关系：`classBasic.cpp` 是开发源；`_4lib_work` 是它的机械拆分，public API 与源码一致；`lib` 由 `_4lib_work` 构建。修改 `classBasic.cpp` 后，按下面的命令重新生成拆分并重建静态库；`smoke.cpp` 直接包含源码，不链接静态库。源码和拆分目前在 GCC 14.2.0 / MinGW-w64 上都零警告编译；拆分和 `lib/` 已于 2026-11-16 刷新。
+`test/*.md` 是 2026-12-21 的历史快照记录，被 git 忽略，不是当前源码的测试结果。旧的 `_4lib_work/CKtree256.cpp` + `_4lib_work/CKtree256.hpp` 和 `lib/libCKtree256.a` 是 11 月的旧 C++ 拆分，不含当前 extC 和缓存后台线程 API；不要把它们当作当前库来链接。
 
-## 目前已经能做什么
+## 现在能做什么
 
-- `createChildren(path, len)` —— 给已存在节点分配 256 槽子指针数组（幂等；路径不存在时安全返回 false）
-- `put_data(path, len, dataP)` —— 沿路径确保节点存在并写入 `dataP`；同一路径重复写入只覆盖指针，不释放旧 data；`dataP` 必须非空，树不拥有 data
-- `get_data(path, len)` —— 按路径读取 `dataP`；路径不存在或节点没有 data 时返回 `nullptr`；`length == 0` 读根节点
-- `erase_data(path, len)` —— 清空已存在节点的 `dataP`，不删除节点；路径不存在返回 false
-- `link_node(dstPath, dstLen, targetPath, targetLen)` —— 按逻辑路径把一个已存在目标节点链接到已存在目的节点；重复调用替换旧路径；两端都必须已存在。目标路径用会抛异常的 `new` 复制，分配失败会传播 `std::bad_alloc`；和 `createChildren` / `put_data` 一样，这个 public `bool` 接口可能抛异常。
-- `get_linkNode(path, len)` —— 解析 `path` 所指向节点上保存的链接；`length == 0` 表示把根节点作为源节点。未命中时走保存的目标路径；**目标节点**的 `hitCounts_4beJumped` 超过阈值（`minCounts_move2cache = 0x0f`）后把该目标放进 HVcache。每次成功解析递增的是目标节点的计数（到 `UINT32_MAX` 饱和），不是源节点的计数。缓存命中时先校验槽 index、generation 和目标自身的缓存标志，再返回缓存中的目标节点 `treeNode*`（不是槽表里的地址）；槽失效时丢弃记录并回到路径查找。源节点不存在、目标不存在或没有链接都返回 `nullptr`。返回的指针只在目标节点存活期间有效。
-- `free_nodeTree(path, len)` —— 递归释放子树、每个节点复制保存的 external path 和它自己的缓存槽；**不释放 `dataP`**，不允许释放根节点；路径不存在返回 false
-- `_mount_node` / `_find_node` / `_create_childrenArray` / `_free_nodeTree` / `_can_putInto_cache` / `_put2cache` / `_get_linkNode` / `_cache_eviction` / `_remove_self_from_cache` / `_forget_link_cache` —— internal 辅助函数；调用方必须持锁；路径版 `_put2cache(path, len)` 只负责解析源节点，然后委托给 `_put2cache(treeNode**, ...)`；`_cache_eviction` 目前没有调用方
-- `HVcache_nodeP` / `HVcache_aliveState` / `HVcache_generation` —— `size + 1` 个槽的非拥有指针表，槽 0 为哨兵；`_can_putInto_cache` 先线性扫描已缓存目标，再取第一个空槽，并报告是否为新放入。`_cache_eviction` 可以 sweep 冷槽、施加淘汰惩罚，槽满时淘汰命中次数最少的节点，但目前还没有调用方
-- `privateMutex` —— 保护树结构与缓存；public 入口每次调用持一次锁，private helper 要求调用方持锁
-
-## 库化拆分
-
-仓库里保留了一份与当前源码同步的库化拆分：
-
-```text
-_4lib_work/CKtree256.hpp      # public header，只放类声明
-_4lib_work/CKtree256.cpp      # 类外实现
-lib/CKtree256.hpp             # 随库分发的头文件
-lib/libCKtree256.a            # 由拆分构建的静态库
-```
-
-修改 `classBasic.cpp` 后重新构建：
-
-```bash
-g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -c _4lib_work/CKtree256.cpp -o CKtree256.o
-ar rcs lib/libCKtree256.a CKtree256.o
-cp _4lib_work/CKtree256.hpp lib/CKtree256.hpp
-```
-
-使用方链接：
-
-```bash
-g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Ilib app.cpp lib/libCKtree256.a -o app
-```
-
-拆分已于 2026-11-16 从当前 `classBasic.cpp` 重新生成，暴露当前类 API（`createChildren`、`put_data`、`get_data`、`erase_data`、`link_node(path, path)`、`get_linkNode(path, len)`、`free_nodeTree`、析构）。用上面的命令编译的临时 consumer 输出 `consumer OK sizeof(Tree256)=64 link/get_linkNode OK`，覆盖 root/key 的 `put_data`、`link_node`、按路径的 `get_linkNode`（含 20 次重复跳转和重新链接到 root）以及 `free_nodeTree`；`get_data`、`erase_data`、`createChildren` 由 `smoke.cpp` 覆盖。
-
-当前只提供 **C++ 类接口**，没有 C 风格 / `extern "C"` 头文件。`Tree256` 依赖 `std::mutex`，`get_linkNode` 返回的是裸 `treeNode*`，不是稳定句柄。未来要给 C、Python 或其它语言用，建议单独加一层 opaque handle + `extern "C"` wrapper，并定义返回节点的存活期规则；设计草案见 `docs/C_API_design.md`。
+- **显式字节路径。** key 是 `(uint8_t* bytes, size_t length)`。`NULL` + 0 长度表示根，`NULL` + 正长度非法。允许内嵌 NUL 和非 ASCII 字节。
+- **树与数据。** `createChildren`、`put_data`、`get_data`、`erase_data`、`free_nodeTree`。`put_data` 会补齐缺失的中间节点，并保存非拥有的 `Type*`（即 `void*`）；传入空数据指针被拒绝。再次 `put_data` 覆盖旧指针，不释放旧对象。`erase_data` 只清空指针，不剪枝、不删链接。`get_data` 对「节点不存在」和「节点没存数据」都返回 `nullptr`。
+- **路径链接。** `link_node(sourceKey, targetKey)` 要求两端节点都存在，复制一份目标路径，后续调用可替换源节点的链接。`get_linkNode` 返回借用的 `treeNode*` 目标节点。`get_linkData(key, jump_times = 1)` 连续跟随指定次数的链接，返回终点节点的数据（传 0 直接读起点数据）；链接中断或数据为空返回 `nullptr`。链接不会钉住目标：目标被释放后该链接就无法解析。
+- **子树释放。** `free_nodeTree` 删除非根子树及其后代，一并清理复制的外部路径和缓存状态；绝不释放数据指针，也拒绝释放根。递归遍历，很深的树可能耗尽调用栈。
+- **热路径缓存。** 每个 `Tree256` 有 `max(HVcache_size, HVcache_minSize)` 个槽，`HVcache_minSize == 255`。链接目标的命中计数超过 `minCounts_move2cache`（15）后可望进入缓存。命中时会校验源节点记录、槽 generation 和目标自缓存状态，通过时直接返回缓存目标；过期记录会清除并回退到路径解析。这是实验性的命中计数缓存，不是 LRU。
+- **缓存控制。** `cache_eviction(sweep = false, hit_downGrade = false, penalty_value = 8u)` 可先把所有命中计数乘 0.8（降 20%），在 sweep 时逐出降级后计数 ≤15 的项；若缓存已满且本轮没逐出，则逐出计数最小的一项。被逐出项的命中计数扣 `penalty_value`。自动淘汰开启期间拒绝手动淘汰。
+- **可选后台淘汰。** `auto_cache_eviction = true` 构造时启动一个后台线程。它在准入失败或定时器到点时醒来，将占用率超过 86% 视为压力，并在树锁下运行 sweep / 降级 / 最小命中计数淘汰。自适应等待时间为 8/16/32/128 秒，细节见 [docs/threading_design_notes.md](docs/threading_design_notes.md)。
+- **统计。** `get_cacheHit_rate()` 是建树以来累计的缓存命中数除以链接跳转数（没有跳转时为 0；返回比例而不是百分数）。`get_backThread_alive()` 是状态标志：只有开启自动淘汰且后台线程未记录到失败时才为 true，并非操作系统的线程存活探测。
+- **C ABI 外观。** `init`、`new_tree`、`destroy_tree`、`live_tree_count`、`get_capacity`，以及返回 `result_*` 的操作包装。句柄带有槽位索引和 generation，已销毁的句柄即使在槽被复用后也会被拒绝。详见头文件注释和 [docs/C_API_design.md](docs/C_API_design.md)。
 
 ## 编译与运行
 
-单文件冒烟测试（直接包含 `classBasic.cpp`）：
+以下命令假定使用 w64devkit GCC 14.2.0，工作目录为仓库根。当前源码在下列严格选项下零警告：
 
-```bash
-g++ -std=c++20 -Wall -Wextra -Wpedantic smoke.cpp -o smoke
-./smoke
+```powershell
+g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror smoke.cpp -o smoke.exe
+.\smoke.exe
+g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror testMain.cpp -o testMain.exe
+.\testMain.exe
 ```
 
-预期输出：
+2026-12-23 实测两次编译均 exit 0 且 stderr 为空；smoke 输出两行 `OK` 并 exit 0。`testMain` 是调试 demo：它启用诊断输出并在运行中打印计数器。
 
-```text
-[smoke] put_data / get_data / erase_data / createChildren / link_node / get_linkNode / free_nodeTree OK
-[smoke] target-side hitCounts_4beJumped admission, cache hit, relink and cached-target free OK
+### 使用 extC 静态库
+
+```powershell
+# C++ 调用方：任选一个头文件，并链接静态库
+g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror app.cpp -Ilib lib/libCKtree256_extC.a -o app.exe
+# C 调用方：包含 CKtree256_extC.h，以 C 编译，再用 C++ 驱动链接
+gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -Ilib -c app.c -o app.obj
+g++ app.obj lib/libCKtree256_extC.a -o app.exe
 ```
 
-当前版本在 GCC 14.2.0 / MinGW-w64 上编译零警告，冒烟测试退出码 0。`testMain.cpp` 是作者自用文件；当前占位也能编译，但不属于冒烟测试覆盖范围。
+`CKtree256_extC.h` 采用显式实参风格：写出 `init(65535)`、`new_tree(255, false, true, false)`、`get_linkData(handle, key, 1)`、`cache_eviction(handle, false, false, 8u)`。`.hpp` 提供 C++ 默认实参和零初始化宏，并为了 NaN 默认值包含 `<math.h>`。`get_linkNode` 暂时只能由 C++ 调用；其余 extC 函数全部是 C linkage。两个头都可用于 C11 及 C++17 以上；C++ 默认实参只是便利。
 
-## TODO / 已知问题
+要从生成的快照重新编译发布用静态库：
 
-按优先级排列，欢迎认领：
+```powershell
+g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -c _4lib_work/CKtree256_extC.cpp -o CKtree256_extC.o
+ar rcs lib/libCKtree256_extC.a CKtree256_extC.o
+```
 
-1. **接口未定型**：public 有 `createChildren`、`put_data`、`get_data`、`erase_data`、`link_node`、`get_linkNode` 和 `free_nodeTree`。link 路径现在可以端到端使用，但还没有公开且稳定的 node 句柄/身份：`get_linkNode` 返回的裸 `treeNode*` 只在目标存活期间有效。`free_nodeTree` 已能释放结构和缓存槽，但 data 删除回调、单节点 vs 子树语义还要定。
-2. **key 与数据契约**：显式 length 已支持嵌入 0；外部路径格式仍需要长度或终结符约定，`dataP` 所有权（当前约定树不 delete，调用方负责）也要最终写死。`get_data` 目前不能区分「路径不存在」和「节点存在但没有 data」。
-3. **缓存尚未完成**：目标侧阈值和 generation 校验已接到 `get_linkNode`。私有的 `_cache_eviction` 已实现 sweep、淘汰惩罚和最少命中次数兜底，但还没有调用方把它接进准入流程，也没有后台线程或 pin（缓存中的节点不可删除）。`_can_putInto_cache` 线性扫描槽表、取第一个空槽；路径版 `_put2cache` 只解析源节点并委托给指针重载，准入逻辑只保留一份；缓存命中返回缓存中的目标节点指针，不是稳定句柄。
-4. **跨分支引用只完成了一半**：现在保存的是逻辑路径副本，但还没有路径校验；结构变化后旧路径可能静默指向另一个节点，需要路径 hash/版本号。并且缺少公开 node 身份/句柄，`get_linkNode` 返回的 `treeNode*` 在 `free_nodeTree` 后可能悬垂。
-5. **子节点表示内存放大**：每节点固定 256 个指针 = 2 KB，稀疏树浪费严重；计划 bitmap + 紧凑数组，或参考 ART 的 Node4/16/48/256。
-6. **`tempNodeP_4easyFind` 隐式状态**：`_node_isExist` 用成员变量回传结果、`_find_node` 再读取并清空；失败或提前返回时可能留下旧值，而且 `_find_node` 里还有一段实际上很难走到的重复遍历。应改为直接返回槽指针，不经过成员变量。
-7. **线程安全未验证**：`privateMutex` 已接入 `createChildren`、`put_data`、`get_data`、`erase_data`、`link_node`、`get_linkNode`、`free_nodeTree` 和析构；private helper 要求调用方持锁。没有并发测试，锁粒度也还没定。后台淘汰线程有计划但未实现；生命周期和锁顺序约束见 `docs/threading_design_notes.md`。
-8. **持久化还做不到「直接 dump」**：`childFP` 是裸指针，跨进程/落盘前必须改成 arena + 偏移，或序列化时转节点 id。
-9. **没有正式测试与 CI**：`smoke.cpp` 覆盖当前 public API，包括 `link_node` / `get_linkNode`、重复跳转、重新链接和缓存中目标的释放；`testMain.cpp` 是作者自用文件。但没有单元测试框架、CMake、GitHub Actions，`_cache_eviction` 因为没有调用方也没有直接测试。
-10. **递归释放的深度 = key 长度**：作者已知并接受深 key 可能爆栈，后续可改显式栈。
-11. **命名遗留**：`size0f_HVcache`、`length_externaRelatedlLink_nodePath`、`self_cacheIndex` 等拼写/风格待统一。
-12. **异常安全**：`_mount_node` / `_create_childrenArray` 和 `_link_node` 现在都用抛异常的 `new`，所以 public `bool` 接口可能抛 `std::bad_alloc`（头文件注释已写明）；需要 no-throw 契约的调用方必须自己 catch。其它失败路径仍返回 `false`。
-13. **库产物会漂移**：`_4lib_work` 是 `classBasic.cpp` 的手工拆分，`lib` 是针对 GCC 14.2.0 / MinGW-w64 预编译的。源码变化后要重跑构建命令；换 ABI 时应重新编译，不要直接复用这个 archive。
+这个 archive 是一份快照。改动 `classBasic.cpp`、`libs/_stack.h.cpp` 或 `lib_extC.cpp` 后，必须先重新生成 `_4lib_work/CKtree256_extC.cpp` 与两个头，再把新副本发布到 `lib/`。`.hpp` 顶部注释记录当前快照的源文件哈希。不要混用不同快照的头文件和 archive。
+
+### C ABI 一段话
+
+`init(max_tree_size)` 固定进程级树注册表的容量（1..UINT32_MAX-1）；成功后重复调用返回 true 但不会改容量，失败后允许重试。`new_tree` 在尚未初始化时会自动用 65535 调用 init，失败返回零句柄。`destroy_tree` 只对仍存活的匹配句柄返回 true，且不释放数据指针。操作型包装返回 `result_bool`、`result_data`、`result_node` 或 `result_double`：`progress` 0 表示句柄形态不合法，1 表示形态通过但槽已失效、未初始化或 generation 不匹配，2 表示已到达 `Tree256` 方法；`success` 只表示这次方法调用正常返回。先看 `success` 再看 `value`，`value == false` 或 `NULL` 可能是正常业务结果。注册表互斥量让所有句柄调用在进程内串行。
+
+## 缓存与线程约定
+
+- `privateMutex` 保护根、树结构、链接记录和 HVcache 表。`Tree256` 的 public 方法每次调用只加一次锁；private helper 假定调用方已持锁。`Tree256` 不可复制。`auto_cache_eviction = true` 时，后台线程只在状态初始化完成后启动；构造失败会清空未托管的裸指针并重新抛出异常。
+- worker 在 `backThread_CV` 上用初始 16 秒超时等待。每次醒来后计算占用率与准入速度；收到淘汰请求可提前醒，并在 `privateMutex` 下执行一个周期。准入失败会设置请求并唤醒 worker。关闭时先设置 stop 标志、notify、join worker，再在锁下释放节点和缓存数组。不要在 worker 里调用会加锁的 public 方法；它不是回调 API。
+- 缓存不拥有节点：被缓存的目标不能绕过移除槽记录就直接释放。`free_nodeTree`、析构和缓存校验路径在正常流程中维护这个不变式，但没有 public 的 pin 操作。`get_linkNode` 返回的裸指针在内部锁释放后仍是借用的：它与 `free_nodeTree`、析构或另一个线程改树并发时的竞争由调用方管理。
+- `cache_usedSlots` 由准入和移除维护；修复畸形或不一致的缓存槽时不会调整它。不要把内部计数当作 public 不变式。`get_backThread_alive()` 报告的是 worker 失败标志，不是它是否被调度或是否有效工作。
+- C++ API 用会抛异常的 `new`。extC 的操作包装捕获底层调用抛出的 C++ 异常并返回 `success = false`（如果已到达调用则 `progress == 2`）。直接调用 C++ API 仍可能收到 `std::bad_alloc`；`get_linkNode` 指针具有生命周期风险。致命故障和栈溢出不是可恢复的 C++ 异常。
+
+## 已知缺口与 TODO
+
+1. **没有持久化或稳定节点句柄。** 路径是逻辑坐标，但内存表示仍然用裸子节点指针和指针缓存。没有序列化器、arena/重定位布局或跨进程序列化句柄；`nodeHandle` 目前只是保留的结构布局。
+2. **没有 pin 协议。** 热缓存假设被缓存的节点保持分配。缓存记录依附在树节点上；没有 public API 可以钉住 `get_linkNode` 的结果。释放目标节点或其所属树会使借用指针失效。
+3. **共享的查找临时指针。** `_find_node` 仍把实例字段 `tempNodeP_4easyFind` 当作隐式临时状态。它受 `privateMutex` 保护，但重入审计和异常审计比局部变量更困难。
+4. **淘汰粗粒度且仍是实验性质。** 一次 sweep 可能清掉工作集的大量条目，命中计数只是整数，自适应定时器也没有调优。2026-12-21 旧快照的基准不能证明当前性能。修复畸形槽不调整 `cache_usedSlots` 的计数不一致问题仍未解决。
+5. **内存成本。** 一个节点只要有子节点就分配 256 个指针的数组（x86-64 上 2 KiB），哪怕只有一个子节点。长路径还会为每个字节前缀创建一个节点。尚未实现路径压缩、位图子节点、内存池或内存上限。
+6. **递归。** `free_nodeTree` 与析构会按树深递归；很深的子树可能爆栈。建议调用方把极深的树分段释放。
+7. **异常与并发限制。** C++ API 不提供 no-throw 保证。锁是每实例每调用一把；extC 又加了一把进程级 registry 锁。没有跑 TSAN，开发机也没有 ASan；历史压力报告不能证明当前源码线程安全。
+8. **注册表限制。** extC 注册表为进程全局、一次成型：进程退出前不能扩容或重置，槽索引是 uint32_t，销毁后的槽最终会耗尽 64 位 generation 计数器。extC 尚未提供新的稳定节点句柄。
+9. **遗留库过期。** 旧的 11 月 C++ 拆分 `_4lib_work/CKtree256.{hpp,cpp}` 以及 `lib/CKtree256.hpp` + `lib/libCKtree256.a` 在 extC/缓存更新后未重新生成。发布前需要重建或退役。
+10. **测试与文档漂移。** `smoke.cpp` 和 `testMain.cpp` 是 demo，仓库里没有纳入版本管理的 extC/C 回归测试，被忽略的 `test/` 报告只是当时快照的记录。修改源码时要同步更新头文件中的快照哈希和本文档。
+11. **可移植性与命名。** `time_point` 使用了 libstdc++ 实现细节 `std::chrono::_V2::steady_clock::time_point` 别名；预编译 archive 只针对 MinGW-w64 x86-64。像 `backThread_stopRepuested` 和字段拼写遗留尚未清理。
+12. **链接路径与逻辑身份。** 链接保存复制的字节路径，没有修订号或内容哈希。若目标被删除后同一路径被新节点占用，旧链接会解析到新节点。无关修改不会破坏解析，但路径不是跨越节点复用的强身份令牌。
 
 ## 设计要点
 
-- 256 路分叉 = 一次消费一个字节，树深度等于 key 的字节数
-- 跨分支引用保存目标节点的**字节路径**，而不是物理指针，避免悬垂指针
-- 目标节点的 `hitCounts_4beJumped` 超过阈值后，把它的物理指针放进树内缓存槽，实现 O(1) 跳转
-- 缓存是 **non-owning** 的：节点被放进缓存后不能直接删除；`_cache_eviction` 已存在但未接线，pin 协议也还没实现
-- 槽位带 generation；缓存命中必须同时匹配源节点记录的 generation 和目标节点的 self-cache 标志，否则回退到路径查找
-- `get_linkNode` 返回目标节点本身，不是槽地址；该指针只在目标节点存活期间有效，也不是跨进程稳定句柄
-- 库接口保持 C++ 类风格；C ABI 需要额外的 opaque handle 包装层，暂不提供
-
-## 线程与锁约定
-
-- `privateMutex` 保护根指针、树结构和 HVcache 槽表。
-- 已加锁的 public 入口：`createChildren`、`put_data`、`get_data`、`erase_data`、`link_node`、`get_linkNode`、`free_nodeTree`、`~Tree256`。`link_node` 持锁期间可能抛 `std::bad_alloc`，由 RAII 在栈展开时释放锁。`get_linkNode` 解锁后返回裸节点指针，存活期由调用方负责。
-- 要求调用方持锁的 private helper：`_find_node`、`_node_isExist`、`_mount_node`、`_create_childrenArray`、`_can_putInto_cache`、`_remove_self_from_cache`、`_forget_link_cache`、`_put2cache`、`_get_linkNode`、`_cache_eviction`、`_find_from_cache`、`_free_nodeTree`（析构函数在持锁状态下递归调用 `_free_nodeTree`，递归本身不再加锁）。
-- `free_nodeTree` 不允许释放根节点；public 入口每次调用只持一次锁，不调用已经加锁的 public 函数。
-- 目前没有后台线程。若为 `_cache_eviction` 增加后台线程：构造完成后才启动，析构取 `privateMutex` 之前先停止并 join，worker 内不要调用已经加锁的 public 方法；完整清单见 `docs/threading_design_notes.md`。
-
-## 贡献
-
-当前阶段最需要的是**设计讨论**而不是代码量。欢迎开 issue 讨论节点布局、缓存策略、持久化方案；提 PR 前请先说明要解决的问题。
+- 256 路分叉每层消费一个字节；路径是显式长度的字节跨度，不是 NUL 结尾字符串。
+- 跨分支链接用复制的字节路径保存目标；路径解析是逻辑机制，缓存的物理指针只是性能捷径。
+- 缓存按目标命中驱动：目标命中计数超过 15 后，源节点可以记录一个指向缓存目标的指针。命中时用源节点记录的下标和 generation 对照存活槽以及目标自缓存标志；不匹配就清除旧记录并回退路径查找。
+- 缓存不拥有节点。`free_nodeTree` 和树析构必须在释放节点前逐出/忘记相关缓存记录；这就是被缓存目标不能直接删除的原因。
+- 路径是逻辑地址而非强对象 ID：同一路径被复用后旧链接可能指向新节点，当前没有修订号/哈希校验。
+- `get_linkNode` 返回节点本身，不是槽地址；它不是跨进程序列化句柄。
 
 ## License
 
-[MIT](LICENSE)，Copyright (c) 2026 Tyupoi-Chronoce。完整许可证文本见 [LICENSE](LICENSE)。
+[MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)（SPDX：`LicenseRef-MITNC-1.0`），Copyright (c) 2026 Tyupoi-Chronoce。完整许可证文本（含 Excluded Party 和 Excluded Uses 的定义）见 [LICENSE](LICENSE)。
+
+MITNC-1.0 是带 Anthropic, PBC 及相关主体排除条款的 MIT 风格自定义许可，属于 source-available，不是 OSI 批准的开源许可。它向 LICENSE 中定义的 Excluded Party 之外的主体授予 MIT 风格的权利，不限制其他主体的商业使用。此前以 MIT License 发布的版本仍按原 MIT 条款提供。
 
 ## 致谢
 
